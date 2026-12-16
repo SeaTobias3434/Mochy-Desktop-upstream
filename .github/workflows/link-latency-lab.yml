@@ -1,0 +1,87 @@
+name: Link latency laboratory
+on:
+  push:
+    branches: ['test/link-latency-lab']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: link-latency-lab-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  desktop-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git apply --check .github/workflows/desktop-latency.patch && git apply .github/workflows/desktop-latency.patch
+      - run: cargo test --locked --manifest-path core/Cargo.toml link::handoff -- --nocapture
+      - run: cargo test --locked --manifest-path core/Cargo.toml --test handoff_loopback -- --nocapture
+  desktop-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libvulkan-dev
+      - run: git apply --check .github/workflows/desktop-latency.patch && git apply .github/workflows/desktop-latency.patch
+      - run: cargo test --locked --manifest-path native/Cargo.toml --all-targets
+  android-emulator-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Download official public Android baseline
+        run: |
+          curl --fail --location --retry 3 https://github.com/realidkroo/Mochy-Music/releases/download/mochy-10.3.1/app-universal-foss-release.apk -o /tmp/mochy.apk
+          echo '42f1e05fc935da0834488085c2f8e03b6336370362a04bf00484863231c014a7  /tmp/mochy.apk' | sha256sum -c -
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 29
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot -noaudio
+          script: bash .github/workflows/emulator-smoke.sh
+  android-patch-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: realidkroo/Mochy-Music
+          ref: 5f2a6b257c1fd022ddb42bd2151ee622e1539e0f
+          path: android
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Apply pinned Android patch
+        run: |
+          cd android
+          git apply --check ../.github/workflows/android-latency.patch
+          git apply ../.github/workflows/android-latency.patch
+      - name: Compile patched Android source
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager 'platforms;android-37' 'ndk;27.0.12077973'
+          cd android
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:compileX86_64FossDebugKotlin

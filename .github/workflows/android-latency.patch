@@ -1,0 +1,163 @@
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/link/LinkControlRoutes.kt b/app/src/main/kotlin/com/mochyy/mochymusic/link/LinkControlRoutes.kt
+index 4996021..04e0da5 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/link/LinkControlRoutes.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/link/LinkControlRoutes.kt
+@@ -158,6 +158,10 @@ internal class LinkControlRoutes(
+ 
+     // always this phone's own player, so one that is itself steering something doesn't pass the button on
+     private fun control(connection: PlayerConnection, body: JSONObject): LinkResponse {
++        // Opt-in only: older clients still receive the original /control response.
++        if (body.optString("action") == "pause" && body.optBoolean("handoffPauseAck")) {
++            return pauseForHandoff(connection, body)
++        }
+         val position = body.optLong("position", -1L)
+         when (val action = body.optString("action")) {
+             "sync" -> onSync()
+@@ -207,6 +211,44 @@ internal class LinkControlRoutes(
+         return ok()
+     }
+ 
++    // A separate status read is not needed when the source can return a confirmed pause
++    // snapshot in the same response. No queue/stream metadata or database reads here.
++    private fun pauseForHandoff(connection: PlayerConnection, body: JSONObject): LinkResponse {
++        val song = body.optString("expectedSong")
++        val index = body.optInt("expectedIndex", -1)
++        val token = body.optString("handoff")
++        if (song.isBlank() || index < 0 || token.isBlank()) return LinkResponse.status(400)
++
++        var snapshot: JSONObject? = null
++        val deadline = SystemClock.elapsedRealtime() + 1_500L
++        val completed = onMainAndWait {
++            val player = connection.player
++            if (SystemClock.elapsedRealtime() > deadline ||
++                player.currentMediaItem?.mediaId != song || player.currentMediaItemIndex != index) {
++                return@onMainAndWait
++            }
++            val wasPlaying = player.playWhenReady && player.playbackState != Player.STATE_ENDED
++            connection.service.transport.cancel()
++            player.pause()
++            if (player.isPlaying || player.playWhenReady ||
++                player.currentMediaItem?.mediaId != song || player.currentMediaItemIndex != index) {
++                return@onMainAndWait
++            }
++            snapshot = JSONObject()
++                .put("ok", true)
++                .put("handoffPauseAck", 1)
++                .put("handoff", token)
++                .put("songId", song)
++                .put("index", index)
++                .put("position", player.currentPosition.coerceAtLeast(0L))
++                .put("wasPlaying", wasPlaying)
++                .put("playing", false)
++                .put("playWhenReady", false)
++        }
++        if (!completed) return LinkResponse.status(409)
++        return snapshot?.let { LinkResponse.json(it.toString()) } ?: LinkResponse.status(409)
++    }
++
+     // a controller that says which way it wants the heart only flips it when it isn't that way yet, so the two can't end up opposite
+     private fun like(connection: PlayerConnection, wanted: Boolean?) {
+         var songId: String? = null
+@@ -234,6 +276,7 @@ internal class LinkControlRoutes(
+                 .put("playing", player.isPlaying)
+                 .put("playWhenReady", player.playWhenReady && player.playbackState != Player.STATE_ENDED)
+                 .put("handoffVersion", 1)
++                .put("handoffPauseAck", 1)
+                 .put("shuffle", player.shuffleModeEnabled)
+                 .put("repeat", player.repeatMode)
+                 .put("position", player.currentPosition.coerceAtLeast(0L))
+@@ -329,7 +372,7 @@ internal class LinkControlRoutes(
+         main.post(block)
+     }
+ 
+-    private fun onMainAndWait(block: () -> Unit) {
++    private fun onMainAndWait(block: () -> Unit): Boolean {
+         val done = CountDownLatch(1)
+         main.post {
+             try {
+@@ -338,7 +381,7 @@ internal class LinkControlRoutes(
+                 done.countDown()
+             }
+         }
+-        done.await(2, TimeUnit.SECONDS)
++        return done.await(2, TimeUnit.SECONDS)
+     }
+ 
+     private companion object {
+diff --git a/app/src/main/kotlin/com/mochyy/mochymusic/link/remote/RemoteControl.kt b/app/src/main/kotlin/com/mochyy/mochymusic/link/remote/RemoteControl.kt
+index fc4d122..7767d14 100644
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/link/remote/RemoteControl.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/link/remote/RemoteControl.kt
+@@ -363,24 +363,55 @@ class RemoteControl @Inject constructor(
+                 true
+             } == true
+             if (!localReady || _target.value != target) return false
+-            val latest = call(target, "/now", null) ?: return false
+-            fun sameSong(state: JSONObject) = state.optJSONObject("song")?.optString("id") == current.id &&
+-                state.optInt("index", -1) == index
+-            if (!sameSong(latest)) return false
+-            val playing = latest.optBoolean("playing")
+-            val stopped = if (!playing) latest else {
+-                call(target, "/control", JSONObject().put("action", "pause").put("expectedSong", current.id)
+-                    .put("expectedIndex", index)) ?: return false
+-                withTimeoutOrNull(4_000L) {
+-                    var state = call(target, "/now", null) ?: return@withTimeoutOrNull null
+-                    while (sameSong(state) && state.optBoolean("playing")) {
+-                        delay(150)
+-                        state = call(target, "/now", null) ?: return@withTimeoutOrNull null
+-                    }
+-                    state.takeIf(::sameSong)
+-                } ?: return false
++            val playing: Boolean
++            val resumePosition: Long
++            if (now.optInt("handoffPauseAck") == 1 && index >= 0) {
++                // The peer advertises an atomic pause snapshot. Do not retry or fall
++                // back on a lost/malformed response: its pause may have taken effect.
++                val token = UUID.randomUUID().toString()
++                val ack = call(target, "/control", JSONObject().put("action", "pause")
++                    .put("expectedSong", current.id).put("expectedIndex", index)
++                    .put("handoffPauseAck", true).put("handoff", token)) ?: return false
++                if (ack.optInt("handoffPauseAck") != 1 || ack.optString("handoff") != token ||
++                    ack.optString("songId") != current.id || ack.optInt("index", -1) != index ||
++                    ack.opt("playing") != false || ack.opt("playWhenReady") != false) return false
++                resumePosition = ack.optLong("position", -1L)
++                if (resumePosition < 0L) return false
++                playing = ack.opt("wasPlaying") as? Boolean ?: return false
++            } else {
++                // Compatible with existing desktop builds. Use a short, bounded
++                // backoff only during an active handoff, never for normal polling.
++                val latest = call(target, "/now", null) ?: return false
++                fun sameSong(state: JSONObject) = state.optJSONObject("song")?.optString("id") == current.id &&
++                    state.optInt("index", -1) == index
++                fun wantsPlayback(state: JSONObject) = state.optBoolean("playing") ||
++                    state.optBoolean("playWhenReady")
++                if (!sameSong(latest)) return false
++                playing = wantsPlayback(latest)
++                val stopped = if (!playing) latest else {
++                    call(target, "/control", JSONObject().put("action", "pause").put("expectedSong", current.id)
++                        .put("expectedIndex", index)) ?: return false
++                    withTimeoutOrNull(4_000L) {
++                        // The first check is immediate. Subsequent checks back off
++                        // to the original 150 ms cap on slow or congested links.
++                        var waitMs = 25L
++                        var state = call(target, "/now", null) ?: return@withTimeoutOrNull null
++                        while (sameSong(state) && wantsPlayback(state)) {
++                            delay(waitMs)
++                            waitMs = (waitMs * 2).coerceAtMost(150L)
++                            state = call(target, "/now", null) ?: return@withTimeoutOrNull null
++                        }
++                        state.takeIf { sameSong(it) && !wantsPlayback(it) }
++                    } ?: return false
++                }
++                resumePosition = stopped.optLong("position", -1L)
++                if (resumePosition < 0L) return false
++            }
++            if (_target.value != target || player.currentMediaItem?.mediaId != current.id ||
++                (fullQueue != null && (player.mediaItemCount != songs.size || player.currentMediaItemIndex != queueIndex))) {
++                return false
+             }
+-            connection.seekToHere(stopped.optLong("position", position).coerceAtLeast(0L))
++            connection.seekToHere(resumePosition)
+             stop()
+             player.playWhenReady = playing
+             activated = true

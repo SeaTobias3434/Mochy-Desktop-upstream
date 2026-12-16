@@ -1,0 +1,450 @@
+diff --git a/core/src/link/handoff.rs b/core/src/link/handoff.rs
+new file mode 100644
+index 0000000..d317c73
+--- /dev/null
++++ b/core/src/link/handoff.rs
+@@ -0,0 +1,100 @@
++// Opt-in v1 pause acknowledgement; distinct from the full handoffVersion protocol.
++use super::PlayerMirror;
++use crate::youtube::models::SongItem;
++use serde_json::{json, Value};
++use std::time::{Duration, Instant};
++use tokio::sync::oneshot;
++
++pub struct PauseSpec {
++    pub song: String,
++    pub index: usize,
++    pub token: String,
++}
++
++impl PauseSpec {
++    pub fn parse(body: &Value) -> Option<Self> {
++        let song = body.get("expectedSong")?.as_str()?;
++        let token = body.get("handoff")?.as_str()?;
++        let index = usize::try_from(body.get("expectedIndex")?.as_u64()?).ok()?;
++        if song.trim().is_empty() || token.trim().is_empty() { return None; }
++        Some(Self { song: song.into(), index, token: token.into() })
++    }
++
++    pub fn ack(&self, position_ms: i64, was_playing: bool) -> Value {
++        json!({"ok":true,"handoffPauseAck":1,"handoff":self.token,"songId":self.song,
++            "index":self.index,"position":position_ms.max(0),"wasPlaying":was_playing,
++            "playing":false,"playWhenReady":false})
++    }
++}
++
++pub enum Kind { Playback, Pause(PauseSpec) }
++pub enum Reply {
++    Playback { mirror: PlayerMirror, queue: Vec<SongItem> },
++    Paused(Value),
++}
++
++pub struct Ticket {
++    pub kind: Kind,
++    pub deadline: Instant,
++    pub reply: oneshot::Sender<Reply>,
++}
++impl Ticket {
++    pub fn expired(&self) -> bool {
++        self.reply.is_closed() || Instant::now() >= self.deadline
++    }
++}
++
++pub type Handler = Box<dyn Fn(Ticket) + Send + Sync>;
++
++pub async fn request(handler: &Handler, kind: Kind) -> Option<Reply> {
++    let duration = Duration::from_millis(500);
++    let (reply, recv) = oneshot::channel();
++    handler(Ticket { kind, deadline: Instant::now() + duration, reply });
++    tokio::time::timeout(duration, recv).await.ok()?.ok()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn rejects_invalid_identity() {
++        for body in [
++            json!({"expectedSong":"a","expectedIndex":-1,"handoff":"x"}),
++            json!({"expectedSong":"a","expectedIndex":2}),
++            json!({"expectedSong":"","expectedIndex":2,"handoff":"x"}),
++        ] { assert!(PauseSpec::parse(&body).is_none()); }
++    }
++
++    #[tokio::test]
++    async fn confirms_exact_position_and_token() {
++        let handler: Handler = Box::new(|ticket| {
++            if let Kind::Pause(spec) = ticket.kind {
++                let _ = ticket.reply.send(Reply::Paused(spec.ack(12345, true)));
++            }
++        });
++        let spec = PauseSpec::parse(&json!({"expectedSong":"a","expectedIndex":2,"handoff":"x"})).unwrap();
++        let Some(Reply::Paused(ack)) = request(&handler, Kind::Pause(spec)).await else { panic!("no ack") };
++        assert_eq!(ack, json!({"ok":true,"handoffPauseAck":1,"handoff":"x","songId":"a","index":2,
++            "position":12345,"wasPlaying":true,"playing":false,"playWhenReady":false}));
++    }
++
++    #[tokio::test]
++    async fn no_success_if_player_drops_ticket() {
++        let handler: Handler = Box::new(drop);
++        assert!(request(&handler, Kind::Playback).await.is_none());
++    }
++
++    #[tokio::test]
++    async fn late_ticket_is_expired_and_cannot_ack() {
++        let handler: Handler = Box::new(|ticket| {
++            tokio::spawn(async move {
++                tokio::time::sleep(Duration::from_millis(550)).await;
++                assert!(ticket.expired());
++                assert!(ticket.reply.send(Reply::Playback {mirror: PlayerMirror::default(), queue: vec![]}).is_err());
++            });
++        });
++        assert!(request(&handler, Kind::Playback).await.is_none());
++        tokio::time::sleep(Duration::from_millis(100)).await;
++    }
++}
+diff --git a/core/src/link/mod.rs b/core/src/link/mod.rs
+index 47a753a..2c55eb1 100644
+--- a/core/src/link/mod.rs
++++ b/core/src/link/mod.rs
+@@ -4,6 +4,7 @@ pub mod auth;
+ pub mod cloud;
+ pub mod follow;
+ pub mod http;
++pub mod handoff;
+ pub mod mdns;
+ pub mod snapshot;
+ 
+@@ -374,6 +375,7 @@ pub struct LinkHub {
+     client: reqwest::Client,
+     // where events go, the native app's ui, set once when the link starts
+     events: OnceLock<EventSink>,
++    handoff_handler: OnceLock<handoff::Handler>,
+     // the app's own version, which the phone shows next to this computer's name
+     app_version: OnceLock<&'static str>,
+     name_cache: std::sync::RwLock<String>,
+@@ -687,6 +689,7 @@ impl LinkHub {
+             gateway_peer: RwLock::new(None),
+             client,
+             events: OnceLock::new(),
++            handoff_handler: OnceLock::new(),
+             app_version: OnceLock::new(),
+             name_cache: std::sync::RwLock::new(computer_name()),
+         })
+@@ -909,6 +912,15 @@ impl LinkHub {
+ 
+     // the player mirror
+ 
++    pub fn set_handoff_handler(&self, handler: handoff::Handler) {
++        let _ = self.handoff_handler.set(handler);
++    }
++
++    async fn handoff_request(&self, kind: handoff::Kind) -> Option<handoff::Reply> {
++        handoff::request(self.handoff_handler.get()?, kind).await
++    }
++
++
+     pub async fn update_player(&self, mirror: PlayerMirror) {
+         self.window_shown();
+         *self.mirror.write().await = (mirror, now_ms());
+@@ -918,6 +930,10 @@ impl LinkHub {
+         let (mirror, read_at) = self.mirror.read().await.clone();
+         let moved = if mirror.playing { (now_ms() - read_at) as f64 / 1000.0 } else { 0.0 };
+         let position = if mirror.duration > 0.0 { (mirror.position + moved).min(mirror.duration) } else { mirror.position + moved };
++        self.mirror_json(&mirror, position, art)
++    }
++
++    fn mirror_json(&self, mirror: &PlayerMirror, position: f64, art: Option<&ArtLinks>) -> Value {
+         let up_next: Vec<Value> = mirror
+             .up_next
+             .iter()
+@@ -938,6 +954,10 @@ impl LinkHub {
+             "style": "FLAGSHIP",
+             "styles": [],
+         });
++        if self.handoff_handler.get().is_some() {
++            out["handoffPauseAck"] = json!(1);
++            out["playWhenReady"] = json!(mirror.playing);
++        }
+         if let Some(song) = &mirror.song {
+             out["song"] = song_to_wire(song, art);
+         }
+@@ -1085,8 +1105,33 @@ impl LinkHub {
+         }
+         self.note_controller(&device.name).await;
+         let body = req.json();
++        // The opted-in pause must complete on the actual player thread. It bypasses
++        // artwork and the delayed mirror entirely, and never reports stale success.
++        if req.path == "/control" && body.get("action").and_then(Value::as_str) == Some("pause")
++            && body.get("handoffPauseAck").and_then(Value::as_bool) == Some(true) {
++            if req.method != "POST" {
++                return Response::status(400, "POST required");
++            }
++            let Some(spec) = handoff::PauseSpec::parse(&body) else {
++                return Response::status(400, "invalid handoff");
++            };
++            let Some(handoff::Reply::Paused(ack)) = self.handoff_request(handoff::Kind::Pause(spec)).await else {
++                return Response::status(409, "pause not confirmed");
++            };
++            return Response::json(&ack);
++        }
+         let art = self.art_links(device).await;
+         match req.path.as_str() {
++            "/playback" => {
++                let Some(handoff::Reply::Playback { mirror, queue }) =
++                    self.handoff_request(handoff::Kind::Playback).await else {
++                        return Response::status(409, "local queue unavailable");
++                    };
++                let mut out = self.mirror_json(&mirror, mirror.position, art.as_ref());
++                out["songs"] = json!(queue.iter().map(|song| song_to_wire(song, art.as_ref())).collect::<Vec<_>>());
++                out["queueIndex"] = json!(mirror.index);
++                Response::json(&out)
++            }
+             "/now" => Response::json(&self.now_json(art.as_ref()).await),
+             "/play" => {
+                 let songs = self.songs_for(device, body.get("songs")).await;
+@@ -1126,7 +1171,8 @@ impl LinkHub {
+                     });
+                 } else {
+                     let position = body.get("position").and_then(|v| v.as_f64()).map(|ms| ms / 1000.0);
+-                    self.emit("link://command", json!({ "type": "control", "action": action, "position": position, "value": body.get("value") }));
++                    self.emit("link://command", json!({ "type": "control", "action": action, "position": position, "value": body.get("value"),
++                        "expectedSong": body.get("expectedSong"), "expectedIndex": body.get("expectedIndex") }));
+                 }
+                 Response::ok()
+             }
+diff --git a/core/tests/handoff_loopback.rs b/core/tests/handoff_loopback.rs
+new file mode 100644
+index 0000000..16fe558
+--- /dev/null
++++ b/core/tests/handoff_loopback.rs
+@@ -0,0 +1,52 @@
++use mochy_core::link::{handoff::{self, Handler as HandoffHandler, Kind, PauseSpec, Reply}, http::{Handler, Response, Server}};
++use serde_json::{json, Value};
++use std::{sync::Arc, time::{Duration, Instant}};
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++async fn loopback_pause_ack_latency() {
++    let handler: Handler = Arc::new(move |req| Box::pin(async move {
++        if req.path == "/pause-ack" {
++            let body = req.json();
++            let Some(spec) = PauseSpec::parse(&body) else {return Response::status(400, "bad spec");};
++            let player: HandoffHandler = Box::new(|ticket| {
++                tokio::spawn(async move {
++                    tokio::time::sleep(Duration::from_millis(50)).await;
++                    if let Kind::Pause(spec) = ticket.kind {
++                        let _ = ticket.reply.send(Reply::Paused(spec.ack(12345, true)));
++                    }
++                });
++            });
++            match handoff::request(&player, Kind::Pause(spec)).await {
++                Some(Reply::Paused(v)) => Response::json(&v),
++                _ => Response::status(409, "no ack"),
++            }
++        } else {
++            Response::json(&json!({"playing":false,"position":12345}))
++        }
++    }));
++    let server = Server::start(0, handler).await.unwrap();
++    let base = format!("http://127.0.0.1:{}",server.port);
++    let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
++    let spec = json!({"expectedSong":"a","expectedIndex":2,"handoff":"bench"});
++    let mut ack = Vec::new();
++    let mut legacy = Vec::new();
++    for _ in 0..20 {
++        let at = Instant::now();
++        let result: Value = client.post(format!("{base}/pause-ack")).json(&spec).send().await.unwrap()
++            .error_for_status().unwrap().json().await.unwrap();
++        assert_eq!(result["position"], 12345);
++        assert_eq!(result["playing"], false);
++        assert_eq!(result["handoff"], "bench");
++        ack.push(at.elapsed().as_secs_f64()*1000.0);
++        // Same simulated 50 ms pause; legacy observes it on the next 150 ms poll.
++        let at = Instant::now();
++        tokio::time::sleep(Duration::from_millis(150)).await;
++        let result: Value = client.get(format!("{base}/now")).send().await.unwrap().json().await.unwrap();
++        assert_eq!(result["playing"],false);
++        legacy.push(at.elapsed().as_secs_f64()*1000.0);
++    }
++    ack.sort_by(f64::total_cmp);
++    legacy.sort_by(f64::total_cmp);
++    println!("LOOPBACK, synthetic source delay 50 ms, n=20, legacy median {:.2} ms, ACK median {:.2} ms, legacy p95 {:.2} ms, ACK p95 {:.2} ms", legacy[10], ack[10], legacy[18], ack[18]);
++    // Deliberately do not assert latency thresholds on shared runners.
++}
+diff --git a/native/src/audio/mod.rs b/native/src/audio/mod.rs
+index 3115ee1..84dd239 100644
+--- a/native/src/audio/mod.rs
++++ b/native/src/audio/mod.rs
+@@ -66,6 +66,8 @@ pub struct AudioStats {
+ // what the decoder, the speaker and the ui share, all without locks except the rare error
+ pub(crate) struct Shared {
+     pub paused: AtomicBool,
++    pub pause_request: AtomicU64,
++    pub pause_ack: AtomicU64,
+     // the volume as f32 bits, while each song's own loudness evening is applied by the decoder
+     pub gain: AtomicU32,
+     // frames the speaker has played since the position was last set
+@@ -93,6 +95,8 @@ impl Default for Shared {
+     fn default() -> Self {
+         Self {
+             paused: AtomicBool::new(false),
++            pause_request: AtomicU64::new(0),
++            pause_ack: AtomicU64::new(0),
+             gain: AtomicU32::new(1.0f32.to_bits()),
+             played: AtomicU64::new(0),
+             base_ms: AtomicU64::new(0),
+@@ -279,6 +283,30 @@ impl Player {
+         self.shared.paused.store(paused, Ordering::Release);
+     }
+ 
++    // A handoff must use the position after the fade/callback, not the
++    // position at the moment the UI requested a pause.
++    pub fn pause_for_handoff(&self, deadline: Instant) -> Option<i64> {
++        if Instant::now() >= deadline || self.output.is_none() || !self.has_song()
++            || self.shared.ended.load(Ordering::Acquire) || self.shared.switched.load(Ordering::Acquire)
++            || self.shared.flush.load(Ordering::Acquire) {
++            return None;
++        }
++        let request = self.shared.pause_request.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
++        self.set_paused(true);
++        let until = deadline.min(Instant::now() + Duration::from_millis(150));
++        while Instant::now() < until {
++            if self.shared.pause_ack.load(Ordering::Acquire) == request {
++                if self.shared.switched.load(Ordering::Acquire) || self.shared.ended.load(Ordering::Acquire)
++                    || self.shared.flush.load(Ordering::Acquire) {
++                    return None;
++                }
++                return Some((self.position().max(0.0) * 1000.0).round() as i64);
++            }
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        None
++    }
++
+     pub fn paused(&self) -> bool {
+         self.shared.paused.load(Ordering::Acquire)
+     }
+diff --git a/native/src/audio/output.rs b/native/src/audio/output.rs
+index b3a4c38..77c5721 100644
+--- a/native/src/audio/output.rs
++++ b/native/src/audio/output.rs
+@@ -108,11 +108,18 @@ fn open_on(device: &cpal::Device, shared: Arc<Shared>, make_ring: &mut impl FnMu
+         // a paused speaker that has already faded out takes nothing from the ring, so the song waits where it was
+         if paused && level <= 0.0 {
+             out.fill(0.0);
++            let request = shared.pause_request.load(Ordering::Acquire);
++            shared.pause_ack.store(request, Ordering::Release);
+             return;
+         }
+         let target_gain = f32::from_bits(shared.gain.load(Ordering::Acquire));
+         let available = (ring.slots() / ch) * ch;
+-        let n = available.min(out.len());
++        let mut n = available.min(out.len());
++        // For a handoff, don't consume silent frames past the last fade sample.
++        // Ordinary pause retains its existing ramp and ring behaviour.
++        if paused && shared.pause_request.load(Ordering::Acquire) != shared.pause_ack.load(Ordering::Acquire) {
++            n = n.min((level * FADE_FRAMES).ceil() as usize * ch);
++        }
+         let step_level = if paused { -1.0 / FADE_FRAMES } else { 1.0 / FADE_FRAMES };
+         let step_gain = (target_gain - gain) / frames.max(1) as f32;
+         if let Ok(chunk) = ring.read_chunk(n) {
+diff --git a/native/src/backend.rs b/native/src/backend.rs
+index af749f0..b1f5ba2 100644
+--- a/native/src/backend.rs
++++ b/native/src/backend.rs
+@@ -238,6 +238,7 @@ pub enum LibraryReply {
+ pub enum LinkReply {
+     State(LinkStateView),
+     Command(Value),
++    Handoff(mochy_core::link::handoff::Ticket),
+     Toast(String),
+     PairResult(Result<DeviceView, String>),
+     PairingResult(Result<PairingView, String>),
+@@ -368,6 +369,13 @@ impl Backend {
+                     let local = LocalMusic::new(&library.data_dir());
+                     let mods = Arc::new(tokio::sync::RwLock::new(modules::load(&library.data_dir())));
+                     let link = LinkHub::new(library.clone(), local.clone());
++                    let handoff_outgoing = link_outgoing.clone();
++                    let handoff_wake = wake.clone();
++                    link.set_handoff_handler(Box::new(move |ticket| {
++                        if handoff_outgoing.send(LinkReply::Handoff(ticket)).is_ok() {
++                            handoff_wake();
++                        }
++                    }));
+                     // caps concurrent cover decodes so startup shelves never pile up dozens of decoded bitmaps in ram
+                     let image_gate = Arc::new(tokio::sync::Semaphore::new(4));
+                     // caps concurrent mood category cover prefetches to avoid YouTube rate-limiting
+diff --git a/native/src/shell/mod.rs b/native/src/shell/mod.rs
+index c3c595c..2db5016 100644
+--- a/native/src/shell/mod.rs
++++ b/native/src/shell/mod.rs
+@@ -854,6 +854,7 @@ impl Shell {
+                     steer::follow(self);
+                 }
+                 LinkReply::Command(cmd) => remote::handle_command(self, cmd),
++                LinkReply::Handoff(ticket) => remote::handle_handoff(self, ticket),
+                 LinkReply::Toast(msg) | LinkReply::RemoteError(msg) => self.toast(msg),
+                 LinkReply::PairResult(Ok(dev)) => {
+                     self.onboarding.on_paired(dev.id.clone(), &self.backend);
+diff --git a/native/src/shell/remote.rs b/native/src/shell/remote.rs
+index 96c1757..7d0c241 100644
+--- a/native/src/shell/remote.rs
++++ b/native/src/shell/remote.rs
+@@ -33,6 +33,39 @@ pub(super) fn build_mirror(shell: &Shell) -> PlayerMirror {
+     }
+ }
+ 
++// A fresh player-thread reply, not the asynchronous UI mirror.
++pub(super) fn handle_handoff(shell: &mut Shell, ticket: mochy_core::link::handoff::Ticket) {
++    use mochy_core::link::handoff::{Kind, Reply};
++    if ticket.expired() || shell.steer.is_some() || shell.play.want_now.is_some() {
++        return;
++    }
++    let Some(current) = shell.current.as_ref() else { return };
++    if shell.queue.get(shell.index).map(|s| &s.id) != Some(&current.id) {
++        return;
++    }
++    match &ticket.kind {
++        Kind::Playback => {
++            let reply = Reply::Playback { mirror: build_mirror(shell), queue: shell.queue.clone() };
++            let _ = ticket.reply.send(reply);
++        }
++        Kind::Pause(spec) => {
++            if spec.song != current.id || spec.index != shell.index {
++                return;
++            }
++            let was_playing = shell.playing();
++            // Wait for the actual output callback to finish its normal fade.
++            // Never start a remote device on an unconfirmed pause.
++            let Some(position) = shell.player.pause_for_handoff(ticket.deadline) else {
++                shell.push_player_mirror(true);
++                return;
++            };
++            let ack = spec.ack(position, was_playing);
++            shell.push_player_mirror(true);
++            let _ = ticket.reply.send(Reply::Paused(ack));
++        }
++    }
++}
++
+ // runs a link command a paired phone sent to steer this computer
+ pub(super) fn handle_command(shell: &mut Shell, cmd: serde_json::Value) {
+     let kind = cmd.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+@@ -106,7 +139,15 @@ fn control(shell: &mut Shell, cmd: &serde_json::Value) {
+                 shell.player.set_paused(false);
+             }
+         }
+-        "pause" => shell.player.set_paused(true),
++        "pause" => {
++            if let Some(song) = cmd.get("expectedSong").and_then(|v| v.as_str()) {
++                if shell.steer.is_some() || shell.current.as_ref().map(|s| s.id.as_str()) != Some(song)
++                    || cmd.get("expectedIndex").and_then(|v| v.as_u64()).is_some_and(|i| i != shell.index as u64) {
++                    return;
++                }
++            }
++            shell.player.set_paused(true);
++        }
+         "next" => shell.next(),
+         "previous" => shell.previous(),
+         "seek" => {
