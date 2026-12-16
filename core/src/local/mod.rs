@@ -548,12 +548,21 @@ mod tests {
 
     #[test]
     fn summarizes_discovered_folders_to_top_music_dirs() {
-        let roots = vec![PathBuf::from("/Users/test")];
+        let root = std::env::temp_dir().join("mochy-local-test");
+        let roots = vec![root.clone()];
+        let music = root.join("Music");
+        let downloads = root.join("Downloads");
         let files = vec![
-            PathBuf::from("/Users/test/Music/ArtistA/Album1/01.flac"),
-            PathBuf::from("/Users/test/Music/ArtistB/02.mp3"),
-            PathBuf::from("/Users/test/Downloads/track.m4a"),
+            music.join("ArtistA").join("Album1").join("01.flac"),
+            music.join("ArtistB").join("02.mp3"),
+            downloads.join("track.m4a"),
         ];
-        assert_eq!(summarize_folders(&files, &roots), vec!["/Users/test/Downloads", "/Users/test/Music"]);
+        assert_eq!(
+            summarize_folders(&files, &roots),
+            vec![
+                downloads.to_string_lossy().into_owned(),
+                music.to_string_lossy().into_owned(),
+            ],
+        );
     }
 }
