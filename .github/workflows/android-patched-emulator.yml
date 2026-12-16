@@ -28,7 +28,24 @@ jobs:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
       - name: Install required platform and NDK
-        run: sdkmanager 'platforms;android-37' 'ndk;27.0.12077973'
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "SDK root: $SDK_ROOT"
+          ls -l "$SDK_ROOT/platforms" || true
+          SDK="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK" ]; then SDK="$(command -v sdkmanager)"; fi
+          "$SDK" --list --channel=3 > /tmp/sdk-packages.txt
+          grep -E 'platforms;android-(37|36)' /tmp/sdk-packages.txt || true
+          if [ ! -f "$SDK_ROOT/platforms/android-37/android.jar" ]; then
+            if grep -qE '^[[:space:]]*platforms;android-37[[:space:]]' /tmp/sdk-packages.txt; then
+              "$SDK" --install --channel=3 'platforms;android-37'
+            else
+              echo "::warning::API 37 unavailable in this runner; testing source with compile/target SDK 36 only."
+              "$SDK" --install 'platforms;android-36'
+              sed -i -e 's/compileSdk = 37/compileSdk = 36/' -e 's/targetSdk = 37/targetSdk = 36/' android/app/build.gradle.kts
+            fi
+          fi
+          "$SDK" --install 'ndk;27.0.12077973' 
       - name: Apply and build the Android patch
         working-directory: android
         run: |
