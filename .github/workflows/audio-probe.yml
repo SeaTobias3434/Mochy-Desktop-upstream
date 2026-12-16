@@ -15,6 +15,6 @@ jobs:
           persist-credentials: false
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libasound2-plugins pkg-config pulseaudio pulseaudio-utils
+          sudo apt-get install -y libasound2-dev libasound2-plugins alsa-utils pkg-config pulseaudio pulseaudio-utils
       - name: Decode generated WAV and verify actual virtual output pause
         run: bash .github/workflows/audio-probe.sh

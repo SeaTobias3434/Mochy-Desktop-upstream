@@ -42,7 +42,17 @@ fn main() {
     });
     let mut p=Player::new();
     p.load(StreamBuffer::from_file(source).expect("WAV"), 25.0, None);
-    wait_until("decoder never played audio", 5000, || p.position()>0.1);
+    eprintln!("CPAL devices: {:?}", audio::output_devices());
+    let startup=Instant::now();
+    while p.position()<=0.1 {
+        if let Some(e)=p.error() { panic!("decoder error: {e}"); }
+        if startup.elapsed()>Duration::from_secs(12) {
+            panic!("decoder never played audio; stalled={} stats={:?} buffering={}",p.output_stalled(),p.stats(),p.buffering());
+        }
+        p.keep_output_alive();
+        thread::sleep(Duration::from_millis(20));
+    }
+    eprintln!("Audio started: {:?}",p.stats());
     wait_until("monitor never received non-silent PCM", 5000, || loud.load(Ordering::Relaxed)>2);
     let mut ack_ms=Vec::new();
     let mut position_advance=Vec::new();
@@ -89,7 +99,19 @@ pulseaudio --start --exit-idle-time=-1
 pactl load-module module-null-sink sink_name=mochy_lab rate=48000 channels=2
 pactl set-default-sink mochy_lab
 pactl set-default-source mochy_lab.monitor
-printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > "$HOME/.asoundrc"
+cat > "$HOME/.asoundrc" <<'ALSA'
+pcm.!default {
+    type plug
+    slave.pcm "pulse"
+    hint { show on description "Mochy PulseAudio virtual playback" }
+}
+ctl.!default { type pulse }
+ALSA
+export PULSE_SINK=mochy_lab
+export PULSE_SOURCE=mochy_lab.monitor
 export PULSE_LATENCY_MSEC=20
 pactl list short sinks
+# Preflight the API the Rust audio backend uses.
+aplay -L
+aplay -D default -d 1 /tmp/mochy-probe.wav
 cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav
