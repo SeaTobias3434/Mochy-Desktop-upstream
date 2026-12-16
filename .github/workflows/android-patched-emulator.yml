@@ -1,0 +1,65 @@
+name: Build and boot patched Mochy Android
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/android-patched-emulator.yml']
+permissions:
+  contents: read
+jobs:
+  build-and-boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: realidkroo/Mochy-Music
+          ref: 5f2a6b257c1fd022ddb42bd2151ee622e1539e0f
+          path: android
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install required platform and NDK
+        run: sdkmanager 'platforms;android-37' 'ndk;27.0.12077973'
+      - name: Apply and build the Android patch
+        working-directory: android
+        run: |
+          git apply --check ../.github/workflows/android-latency.patch
+          git apply ../.github/workflows/android-latency.patch
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+          fi
+          chmod +x gradlew
+          ./gradlew assembleUniversalFossDebug --no-configuration-cache --console=plain --warning-mode summary
+          find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print
+          cp "$(find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print -quit)" /tmp/mochy-patched.apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 29
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot
+          script: |
+            adb shell getprop ro.build.version.sdk
+            adb install /tmp/mochy-patched.apk
+            adb shell pm path com.mochy.mochymusic.debug
+            adb shell monkey -p com.mochy.mochymusic.debug -c android.intent.category.LAUNCHER 1
+            sleep 10
+            adb shell pidof com.mochy.mochymusic.debug
+            echo 'PATCHED APK booted: not a complete Link handoff test'

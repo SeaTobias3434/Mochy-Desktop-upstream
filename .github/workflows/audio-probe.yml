@@ -2,6 +2,7 @@ name: Real Desktop virtual audio probe
 on:
   push:
     branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/audio-probe.sh']
 permissions:
   contents: read
 jobs:
