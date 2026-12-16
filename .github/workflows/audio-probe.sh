@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+git apply --check .github/workflows/desktop-latency.patch
+git apply .github/workflows/desktop-latency.patch
+mkdir -p audio-lab/src
+cat > audio-lab/Cargo.toml <<'TOML'
+[package]
+name = "mochy-audio-probe"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+symphonia = { version = "0.6", default-features = false, features = ["aac", "alac", "isomp4", "flac", "mp3", "ogg", "vorbis", "mkv", "wav", "pcm", "aiff"] }
+symphonia-opus = "0.1.3"
+cpal = "0.18"
+rtrb = "0.4"
+rubato = "5"
+TOML
+cat > audio-lab/src/main.rs <<'RUST'
+#[path = "../../native/src/audio/mod.rs"]
+mod audio;
+mod diag { pub fn log(s: &str) { eprintln!("{s}"); } }
+use audio::{Player, stream::StreamBuffer};
+use std::{io::Read, process::{Command, Stdio}, sync::{Arc,atomic::{AtomicU64, Ordering}},thread,time::{Duration,Instant}};
+fn wait_until(label: &str, ms: u64, check: impl Fn() -> bool) {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while !check() { assert!(Instant::now() < until, "{label}"); thread::sleep(Duration::from_millis(5)); }
+}
+fn main() {
+    let source = std::path::PathBuf::from(std::env::args().nth(1).expect("WAV path"));
+    // Observe actual PCM from the virtual output monitor, not decoder state alone.
+    let mut capture = Command::new("parec").args(["--device=mochy_lab.monitor","--rate=48000","--channels=2","--format=s16le","--latency-msec=20"]).stdout(Stdio::piped()).spawn().expect("parec");
+    let mut pcm = capture.stdout.take().unwrap();
+    let loud = Arc::new(AtomicU64::new(0));
+    let quiet = Arc::new(AtomicU64::new(0));
+    let (l,q)=(loud.clone(),quiet.clone());
+    let reader = thread::spawn(move ||{
+        let mut buf=[0u8;1920]; // 10ms stereo 48kHz
+        while pcm.read_exact(&mut buf).is_ok() {
+            let peak=buf.chunks_exact(2).map(|b| i16::from_le_bytes([b[0],b[1]]).unsigned_abs()).max().unwrap_or(0);
+            if peak>1000 {l.fetch_add(1,Ordering::Relaxed);} else if peak<50 {q.fetch_add(1,Ordering::Relaxed);}
+        }
+    });
+    let mut p=Player::new();
+    p.load(StreamBuffer::from_file(source).expect("WAV"), 25.0, None);
+    wait_until("decoder never played audio", 5000, || p.position()>0.1);
+    wait_until("monitor never received non-silent PCM", 5000, || loud.load(Ordering::Relaxed)>2);
+    let mut ack_ms=Vec::new();
+    let mut position_advance=Vec::new();
+    for i in 0..20 {
+        let before=p.position();
+        let loud_before=loud.load(Ordering::Relaxed);
+        p.set_paused(false);
+        wait_until("resume never advanced", 2000, || p.position()>before+0.07);
+        wait_until("resume never reached monitor", 2000, || loud.load(Ordering::Relaxed)>loud_before+2);
+        let before=p.position();
+        let start=Instant::now();
+        let pos=p.pause_for_handoff(start+Duration::from_millis(500)).expect("callback did not confirm within deadline");
+        let delay=start.elapsed().as_secs_f64()*1000.0;
+        let after=p.position();
+        assert!(p.paused());
+        assert!((pos as f64-after*1000.0).abs()<=1.0);
+        assert!(after>=before);
+        let q0=quiet.load(Ordering::Relaxed);
+        wait_until("monitor did not reach silence", 3000, || quiet.load(Ordering::Relaxed)>q0+2);
+        thread::sleep(Duration::from_millis(100));
+        assert!((p.position()-after).abs()<0.001,"paused playhead drifted");
+        let l0=loud.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(loud.load(Ordering::Relaxed),l0,"monitor emitted audio after settling");
+        let repeated=p.pause_for_handoff(Instant::now()+Duration::from_millis(500)).expect("already-paused ack");
+        assert_eq!(pos,repeated);
+        assert_eq!(p.pause_for_handoff(Instant::now()-Duration::from_millis(1)),None);
+        println!("AUDIO_PROBE trial={i} ack_ms={delay:.3} playhead_ms={pos} advance_ms={:.3}",(after-before)*1000.0);
+        ack_ms.push(delay); position_advance.push((after-before)*1000.0);
+    }
+    p.stop();
+    let _=capture.kill(); let _=capture.wait(); let _=reader.join();
+    ack_ms.sort_by(f64::total_cmp);position_advance.sort_by(f64::total_cmp);
+    println!("AUDIO_PROBE_RESULT n=20 ack_median_ms={:.3} ack_p95_ms={:.3} ack_max_ms={:.3} playhead_advance_p95_ms={:.3}; actual Desktop decoder and virtual PCM, not Android transfer", (ack_ms[9]+ack_ms[10])/2.0, ack_ms[18], ack_ms[19], position_advance[18]);
+}
+RUST
+python3 - <<'PY'
+import wave,math,struct
+with wave.open('/tmp/mochy-probe.wav','wb') as w:
+    w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
+    w.writeframes(b''.join(struct.pack('<hh',s,s) for i in range(25*48000) for s in [int(12000*math.sin(2*math.pi*440*i/48000))]))
+PY
+pulseaudio --start --exit-idle-time=-1
+pactl load-module module-null-sink sink_name=mochy_lab rate=48000 channels=2
+pactl set-default-sink mochy_lab
+pactl set-default-source mochy_lab.monitor
+printf 'pcm.!default { type pulse }\nctl.!default { type pulse }\n' > "$HOME/.asoundrc"
+export PULSE_LATENCY_MSEC=20
+pactl list short sinks
+cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav

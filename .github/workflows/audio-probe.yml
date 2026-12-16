@@ -1,0 +1,19 @@
+name: Real Desktop virtual audio probe
+on:
+  push:
+    branches: ['test/link-audio-probe']
+permissions:
+  contents: read
+jobs:
+  virtual-pcm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libasound2-plugins pkg-config pulseaudio pulseaudio-utils
+      - name: Decode generated WAV and verify actual virtual output pause
+        run: bash .github/workflows/audio-probe.sh
