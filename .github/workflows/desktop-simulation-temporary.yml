@@ -1,0 +1,214 @@
+name: Desktop simulation (temporary)
+on:
+  push:
+    branches: ['test/windows-regression']
+    paths: ['.github/workflows/desktop-simulation-temporary.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  protocol:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Real Link HTTP transport with a synthetic phone
+        shell: bash
+        run: |
+          mkdir -p core/tests
+          cat > core/tests/ci_link_transport.rs <<'RUST'
+          use mochy_core::link::{auth, http::{Handler, Response, Server}};
+          use std::sync::{Arc, Mutex};
+          use std::time::Duration;
+          
+          #[tokio::test]
+          async fn signed_mock_phone_handoff_rejects_replay_and_tampering() {
+              let verifier = Arc::new(Mutex::new(auth::Verifier::default()));
+              let received = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+              let copy = received.clone();
+              let handler: Handler = Arc::new(move |request| {
+                  let verifier = verifier.clone();
+                  let received = copy.clone();
+                  Box::pin(async move {
+                      if verifier.lock().unwrap().verify(&request, |id| (id == "ci-phone").then(|| "synthetic-ci-key".into())).is_err() {
+                          return Response::status(401, "denied");
+                      }
+                      received.lock().unwrap().push(request.json());
+                      Response::ok()
+                  })
+              });
+              let server = Server::start(0, handler).await.unwrap();
+              let url = format!("http://127.0.0.1:{}/control", server.port);
+              let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+              let payload = serde_json::json!({"queue":["a","b","a"],"index":2,"positionMs":12345,"playing":false,"shuffle":true});
+              let bytes = serde_json::to_vec(&payload).unwrap();
+              let signature = auth::header("ci-phone", "synthetic-ci-key", "POST", &url, &bytes, 0);
+              let send = || client.post(&url).header(auth::HEADER, &signature).body(bytes.clone());
+              assert_eq!(send().send().await.unwrap().status().as_u16(), 200);
+              assert_eq!(send().send().await.unwrap().status().as_u16(), 401);
+              let fresh = auth::header("ci-phone", "synthetic-ci-key", "POST", &url, &bytes, 0);
+              assert_eq!(client.post(&url).header(auth::HEADER, fresh).body("{}").send().await.unwrap().status().as_u16(), 401);
+              assert_eq!(client.post(&url).body(bytes).send().await.unwrap().status().as_u16(), 401);
+              assert_eq!(*received.lock().unwrap(), vec![payload]);
+          }
+          
+          #[tokio::test]
+          async fn local_http_media_range_and_error_responses() {
+              let path = std::env::temp_dir().join(format!("mochy-ci-{}", uuid::Uuid::new_v4()));
+              let bytes = b"0123456789";
+              std::fs::write(&path, bytes).unwrap();
+              let copy = path.clone();
+              let handler: Handler = Arc::new(move |request| {
+                  let path = copy.clone();
+                  Box::pin(async move { Response::ranged_file(request.header("range"), path, 10, "audio/wav") })
+              });
+              let server = Server::start(0, handler).await.unwrap();
+              let url = format!("http://127.0.0.1:{}/audio", server.port);
+              let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+              let result = client.get(&url).header("range", "bytes=2-5").send().await.unwrap();
+              assert_eq!(result.status().as_u16(), 206);
+              assert_eq!(result.headers()["content-range"], "bytes 2-5/10");
+              assert_eq!(result.bytes().await.unwrap().as_ref(), b"2345");
+              let result = client.get(&url).header("range", "bytes=99-").send().await.unwrap();
+              assert_eq!(result.status().as_u16(), 416);
+              let result = client.head(&url).send().await.unwrap();
+              assert_eq!(result.status().as_u16(), 200);
+              assert_eq!(result.headers()["content-length"], "10");
+              assert!(result.bytes().await.unwrap().is_empty());
+              assert_eq!(client.get(&url).send().await.unwrap().bytes().await.unwrap().as_ref(), bytes);
+              drop(server);
+              std::fs::remove_file(path).unwrap();
+          }
+          RUST
+          cargo test --locked --manifest-path core/Cargo.toml --test ci_link_transport -- --nocapture
+          cargo test --locked --manifest-path core/Cargo.toml --lib
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build and virtual display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libvulkan-dev mesa-vulkan-drivers xvfb dbus-x11
+      - name: Real native decoder with generated PCM
+        shell: bash
+        run: |
+          cat >> native/src/audio/decode.rs <<'RUST'
+          
+          #[cfg(test)]
+          mod ci_generated_audio {
+              use super::*;
+          
+              fn wav(rate: u32) -> Vec<u8> {
+                  let count = rate * 2;
+                  let size = count * 2;
+                  let mut bytes = Vec::with_capacity((44 + size) as usize);
+                  bytes.extend_from_slice(b"RIFF");
+                  bytes.extend_from_slice(&(36 + size).to_le_bytes());
+                  bytes.extend_from_slice(b"WAVEfmt ");
+                  bytes.extend_from_slice(&16u32.to_le_bytes());
+                  bytes.extend_from_slice(&1u16.to_le_bytes());
+                  bytes.extend_from_slice(&1u16.to_le_bytes());
+                  bytes.extend_from_slice(&rate.to_le_bytes());
+                  bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+                  bytes.extend_from_slice(&2u16.to_le_bytes());
+                  bytes.extend_from_slice(&16u16.to_le_bytes());
+                  bytes.extend_from_slice(b"data");
+                  bytes.extend_from_slice(&size.to_le_bytes());
+                  for i in 0..count {
+                      let v: i16 = if i < rate { 1000 } else { 8000 };
+                      bytes.extend_from_slice(&v.to_le_bytes());
+                  }
+                  bytes
+              }
+              fn source(bytes: &[u8]) -> Arc<StreamBuffer> {
+                  let source = StreamBuffer::new();
+                  source.set_total(bytes.len() as u64);
+                  for chunk in bytes.chunks(997) { source.push(chunk); }
+                  source.finish(true);
+                  source
+              }
+              #[test]
+              fn pcm_decode_mono_to_stereo_and_accurate_seek() {
+                  let rate = 16000;
+                  let mut session = open(source(&wav(rate)), rate).expect("generated PCM must open");
+                  assert_eq!(session.meta.sample_rate, Some(rate));
+                  let first = session.next_stereo().expect("decoded first packet");
+                  assert!(!first.is_empty());
+                  assert!(first.chunks_exact(2).all(|s| (s[0] - s[1]).abs() < 0.00001));
+                  assert!(first.iter().take(512).all(|s| s.is_finite() && s.abs() < 0.04));
+                  session.seek(1.25);
+                  let after = session.next_stereo().expect("decoded post-seek audio");
+                  assert!(after.iter().all(|s| s.is_finite() && *s > 0.15 && *s < 0.35));
+              }
+              #[test]
+              fn pcm_resamples_to_output_rate_and_drains() {
+                  let mut session = open(source(&wav(16000)), 48000).expect("resampling must open");
+                  assert_eq!(session.meta.resampled_from, Some(16000));
+                  assert_eq!(session.meta.resampled_to, Some(48000));
+                  let mut count = 0;
+                  for _ in 0..1000 {
+                      match session.next_stereo() {
+                          Some(samples) => {
+                              assert!(samples.len() % 2 == 0 && samples.iter().all(|s| s.is_finite()));
+                              count += samples.len() / 2;
+                          }
+                          None => {
+                              assert!((90000..=104000).contains(&count), "unexpected output frames: {count}");
+                              return;
+                          }
+                      }
+                  }
+                  panic!("decoder failed to drain");
+              }
+              #[test]
+              fn invalid_audio_fails_gracefully() {
+                  assert!(open(source(b"not an audio stream"), 48000).is_err());
+              }
+          }
+          RUST
+          cargo test --locked --manifest-path native/Cargo.toml ci_generated_audio -- --nocapture
+          cargo test --locked --manifest-path native/Cargo.toml --all-targets
+      - name: Compile native application
+        run: cargo build --locked --manifest-path native/Cargo.toml
+      - name: Render real UI headless, with isolated settings
+        shell: bash
+        run: |
+          mkdir -p snapshots
+          export MOCHY_DATA_DIR="$RUNNER_TEMP/mochy-ci-test-data"
+          mkdir -p "$MOCHY_DATA_DIR"
+          python - <<'PY'
+          import os, pathlib, struct, subprocess
+          exe = pathlib.Path("native/target/debug/mochy-native" + (".exe" if os.name == "nt" else "")).resolve()
+          prefix = [] if os.name == "nt" else ["xvfb-run", "-a"]
+          for name, size, args in [("library", (960, 640), ["--tab", "library"]), ("local", (800, 600), ["--tab", "local"]), ("narrow-settings", (480, 800), ["--settings", "--tab", "local"])]:
+              output = pathlib.Path("snapshots") / (name + ".png")
+              subprocess.run(prefix + [str(exe), "--snapshot", str(output.resolve()), "--size", f"{size[0]}x{size[1]}", "--scale", "1", "--profile"] + args, check=True, timeout=150)
+              with output.open("rb") as f:
+                  header = f.read(24)
+              assert header[:8] == b"\x89PNG\r\n\x1a\n", f"Invalid PNG: {output}"
+              assert struct.unpack(">II", header[16:24]) == size, f"Unexpected dimensions: {output}"
+              print(f"Rendered {name}: {size}, {output.stat().st_size} bytes")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-snapshots-${{ matrix.os }}
+          path: snapshots/
+          retention-days: 3
+          if-no-files-found: ignore
+
