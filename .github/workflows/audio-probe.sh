@@ -36,6 +36,7 @@ pub fn probe_decoder(source: Arc<StreamBuffer>) {
     drop(tx);
 }
 impl Player {
+    pub fn probe_beats(&self) -> u64 { self.shared.beats.load(Ordering::Relaxed) }
     pub fn probe_state(&self) -> String {
         format!("beats={} played={} flush={} paused={} decoded_all={} ended={} lost={}",
           self.shared.beats.load(Ordering::Relaxed),self.shared.played.load(Ordering::Relaxed),
@@ -64,9 +65,19 @@ mod audio;
 mod diag { pub fn log(s: &str) { eprintln!("{s}"); } }
 use audio::{Player, stream::StreamBuffer};
 use std::{io::Read, process::{Command, Stdio}, sync::{Arc,atomic::{AtomicU64, Ordering}},thread,time::{Duration,Instant}};
-fn wait_until(label: &str, ms: u64, check: impl Fn() -> bool) {
+fn wait_until(label: &str, ms: u64, mut check: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_millis(ms);
     while !check() { assert!(Instant::now() < until, "{label}"); thread::sleep(Duration::from_millis(5)); }
+}
+// Linux-only process metrics for this CI probe; not product code and not whole-system CPU.
+fn cpu_ticks() -> u64 {
+    let stat=std::fs::read_to_string("/proc/self/stat").unwrap();
+    let fields: Vec<_>=stat.rsplit_once(')').unwrap().1.split_whitespace().collect();
+    fields[11].parse::<u64>().unwrap()+fields[12].parse::<u64>().unwrap()
+}
+fn rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status").unwrap().lines()
+        .find(|l| l.starts_with("VmRSS:")).unwrap().split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 fn main() {
     let source = std::path::PathBuf::from(std::env::args().nth(1).expect("WAV path"));
@@ -76,17 +87,24 @@ fn main() {
     let mut pcm = capture.stdout.take().unwrap();
     let loud = Arc::new(AtomicU64::new(0));
     let quiet = Arc::new(AtomicU64::new(0));
-    let (l,q)=(loud.clone(),quiet.clone());
+    let quiet_streak_max = Arc::new(AtomicU64::new(0));
+    let (l,q,maxq)=(loud.clone(),quiet.clone(),quiet_streak_max.clone());
     let reader = thread::spawn(move ||{
         let mut buf=[0u8;1920]; // 10ms stereo 48kHz
+        let mut streak=0;
         while pcm.read_exact(&mut buf).is_ok() {
             let peak=buf.chunks_exact(2).map(|b| i16::from_le_bytes([b[0],b[1]]).unsigned_abs()).max().unwrap_or(0);
-            if peak>1000 {l.fetch_add(1,Ordering::Relaxed);} else if peak<50 {q.fetch_add(1,Ordering::Relaxed);}
+            if peak>1000 {l.fetch_add(1,Ordering::Relaxed);}
+            if peak<50 {
+                q.fetch_add(1,Ordering::Relaxed);
+                streak+=1;
+                maxq.fetch_max(streak,Ordering::Relaxed);
+            } else {streak=0;}
         }
     });
     let mut p=Player::new();
     if let Ok(device)=std::env::var("PROBE_DEVICE") {p.set_output(Some(device));}
-    p.load(StreamBuffer::from_file(source).expect("WAV"), 25.0, None);
+    p.load(StreamBuffer::from_file(source.clone()).expect("WAV"), 25.0, None);
     eprintln!("CPAL devices: {:?}", audio::output_devices());
     let startup=Instant::now();
     while p.position()<=0.1 {
@@ -142,17 +160,62 @@ fn main() {
     p.set_paused(false);
     wait_until("seek did not resume at target", 4000, || p.position()>4.05 && p.position()<5.0);
     println!("REGRESSION_PASS ordinary pause/resume and seek");
-    p.stop();
-    let _=capture.kill(); let _=capture.wait(); let _=reader.join();
+    // Print the pause benchmark independently of subsequent extended checks.
     ack_ms.sort_by(f64::total_cmp);position_advance.sort_by(f64::total_cmp);
     println!("AUDIO_PROBE_RESULT variant={} n=20 ack_median_ms={:.3} ack_p95_ms={:.3} ack_max_ms={:.3} playhead_advance_p95_ms={:.3}; actual Desktop decoder and virtual PCM, not Android transfer", std::env::var("RUN_LABEL").unwrap_or_default(), (ack_ms[9]+ack_ms[10])/2.0, ack_ms[18], ack_ms[19], position_advance[18]);
+
+    // Measure steady playback after settling, so pause/seek silences aren't counted.
+    thread::sleep(Duration::from_millis(350));
+    let tick_hz=String::from_utf8(Command::new("getconf").arg("CLK_TCK").output().unwrap().stdout).unwrap()
+        .trim().parse::<f64>().unwrap();
+    let cpu0=cpu_ticks(); let rss0=rss_kb(); let beat0=p.probe_beats();
+    let loud0=loud.load(Ordering::Relaxed); let quiet0=quiet.load(Ordering::Relaxed);
+    quiet_streak_max.store(0,Ordering::Relaxed);
+    let pos0=p.position(); let t0=Instant::now(); let mut buffering_samples=0;
+    while t0.elapsed()<Duration::from_secs(5) {
+        if p.buffering() {buffering_samples+=1;}
+        assert!(p.error().is_none(),"unexpected sustained-playback decoder error");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let wall=t0.elapsed().as_secs_f64(); let advanced=p.position()-pos0;
+    let loud_delta=loud.load(Ordering::Relaxed)-loud0;
+    let quiet_delta=quiet.load(Ordering::Relaxed)-quiet0;
+    let quiet_max=quiet_streak_max.load(Ordering::Relaxed);
+    let cpu_pct=(cpu_ticks()-cpu0) as f64/tick_hz/wall*100.0;
+    println!("PCM_STEADY variant={} wall_ms={:.1} advanced_ms={:.1} callbacks={} loud_blocks={} quiet_blocks={} longest_quiet_ms={} buffering_samples={} process_cpu_pct={:.2} rss_start_kb={} rss_end_kb={}",
+       std::env::var("RUN_LABEL").unwrap_or_default(),wall*1000.0,advanced*1000.0,p.probe_beats()-beat0,
+       loud_delta,quiet_delta,quiet_max*10,buffering_samples,cpu_pct,rss0,rss_kb());
+    assert!(advanced>=wall*0.90 && advanced<=wall*1.10,"virtual playhead advance outside 10% wall-clock");
+    assert!(loud_delta as f64>=wall*90.0,"insufficient non-silent PCM blocks");
+    assert!(quiet_max<=10,"unexpected PCM silence exceeded 100ms");
+    println!("REGRESSION_PASS sustained PCM continuity");
+
+    // Force a real next-track transition from a short fixture and verify the new playhead.
+    p.load(StreamBuffer::from_file("/tmp/mochy-probe-short.wav".into()).expect("short WAV"),2.0,None);
+    p.queue_next(StreamBuffer::from_file(source.clone()).expect("queued WAV"),25.0,None);
+    wait_until("queued track did not advance",8000,|| p.take_switched());
+    wait_until("new track position did not advance",2000,|| p.position()>0.05 && p.position()<2.0);
+    println!("REGRESSION_PASS real queue transition");
+
+    // Unsupported content must report an error and a subsequent valid load must recover.
+    p.load(StreamBuffer::from_file("/tmp/mochy-probe-invalid.wav".into()).expect("invalid fixture"),1.0,None);
+    wait_until("malformed audio did not report error",5000,||p.error().is_some());
+    let recovery_loud=loud.load(Ordering::Relaxed);
+    p.load(StreamBuffer::from_file(source).expect("valid WAV"),25.0,None);
+    wait_until("did not recover after invalid audio",5000,||p.error().is_none() && p.position()>0.1 && loud.load(Ordering::Relaxed)>recovery_loud+10);
+    println!("REGRESSION_PASS malformed audio error and recovery");
+    p.stop();
+    let _=capture.kill(); let _=capture.wait(); let _=reader.join();
 }
 RUST
 python3 - <<'PY'
 import wave,math,struct
-with wave.open('/tmp/mochy-probe.wav','wb') as w:
-    w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
-    w.writeframes(b''.join(struct.pack('<hh',s,s) for i in range(25*48000) for s in [int(12000*math.sin(2*math.pi*440*i/48000))]))
+for filename,seconds,hz in [('mochy-probe.wav',25,440),('mochy-probe-short.wav',2,660)]:
+    with wave.open('/tmp/'+filename,'wb') as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
+        w.writeframes(b''.join(struct.pack('<hh',s,s) for i in range(seconds*48000) for s in [int(12000*math.sin(2*math.pi*hz*i/48000))]))
+with open('/tmp/mochy-probe-invalid.wav','wb') as f:
+    f.write(b'Mochy regression invalid audio fixture' * 50)
 PY
 pulseaudio --start --exit-idle-time=-1
 pactl load-module module-null-sink sink_name=mochy_lab rate=48000 channels=2
@@ -199,7 +262,7 @@ p.write_text(s)
 PYBUF
         label="${variant}_${frames}"
         echo "MATRIX_BEGIN $label"
-        if RUN_LABEL="$label" PROBE_DEVICE=alsa:pulse timeout 65s cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav 2>&1 | tee "/tmp/$label.log"; then
+        if RUN_LABEL="$label" PROBE_DEVICE=alsa:pulse timeout 90s cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav 2>&1 | tee "/tmp/$label.log"; then
             echo "MATRIX_PASS $label"
         else
             echo "MATRIX_FAIL $label"
@@ -208,5 +271,5 @@ PYBUF
         pkill -x parec || true
     done
 done
-grep -h 'AUDIO_PROBE_RESULT\|REGRESSION_PASS' /tmp/{baseline,candidate}_{480,240,120}.log || true
+grep -h 'AUDIO_PROBE_RESULT\|REGRESSION_PASS\|PCM_STEADY' /tmp/{baseline,candidate}_{480,240,120}.log || true
 exit "$required_failed"

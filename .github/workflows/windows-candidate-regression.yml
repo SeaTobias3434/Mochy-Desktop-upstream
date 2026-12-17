@@ -1,0 +1,29 @@
+name: Windows candidate regression
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/windows-candidate-regression.yml']
+permissions:
+  contents: read
+jobs:
+  windows-core:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: git config core.autocrlf false && git checkout-index -a -f && git apply --check .github/workflows/desktop-latency.patch && git apply .github/workflows/desktop-latency.patch && git apply --check .github/workflows/same-callback-ack.patch && git apply .github/workflows/same-callback-ack.patch
+      - run: cargo test --locked --manifest-path core/Cargo.toml --all-targets
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: git config core.autocrlf false && git checkout-index -a -f && git apply --check .github/workflows/desktop-latency.patch && git apply .github/workflows/desktop-latency.patch && git apply --check .github/workflows/same-callback-ack.patch && git apply .github/workflows/same-callback-ack.patch
+      - run: cargo test --locked --manifest-path native/Cargo.toml --all-targets
+      - run: cargo build --locked --manifest-path native/Cargo.toml --bin mochy-native
