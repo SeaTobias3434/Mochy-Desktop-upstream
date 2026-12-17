@@ -1,0 +1,26 @@
+--- a/core/src/local/mod.rs
++++ b/core/src/local/mod.rs
+@@ -548,11 +548,16 @@
+ 
+     #[test]
+     fn summarizes_discovered_folders_to_top_music_dirs() {
+-        let roots = vec![PathBuf::from("/Users/test")];
+-        let files = vec![
+-            PathBuf::from("/Users/test/Music/ArtistA/Album1/01.flac"),
+-            PathBuf::from("/Users/test/Music/ArtistB/02.mp3"),
+-            PathBuf::from("/Users/test/Downloads/track.m4a"),
+-        ];
+-        assert_eq!(summarize_folders(&files, &roots), vec!["/Users/test/Downloads", "/Users/test/Music"]);
++        // Construct fixtures and expectations with native path separators.
++        let root = std::env::temp_dir().join("mochy-test-user");
++        let files = vec![
++            root.join("Music").join("ArtistA").join("Album1").join("01.flac"),
++            root.join("Music").join("ArtistB").join("02.mp3"),
++            root.join("Downloads").join("track.m4a"),
++        ];
++        let expected: Vec<String> = ["Downloads", "Music"]
++            .iter()
++            .map(|name| root.join(name).to_string_lossy().into_owned())
++            .collect();
++        assert_eq!(summarize_folders(&files, &[root]), expected);
+     }

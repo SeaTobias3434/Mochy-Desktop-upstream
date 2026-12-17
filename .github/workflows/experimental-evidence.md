@@ -37,3 +37,7 @@ Full app music queue and streaming under real network disruption, paired bidirec
 - Free Nemotron Ultra was consulted (generation gen-1797481939-tAD9qQmhcLcSVODW21re); its response was truncated. X11 dependency and lifecycle-testing suggestions were independently checked; unverified thresholds were not adopted.
 
 Next iteration: inspect these exact jobs before rerunning or changing the patches. Investigate any failures and distinguish test harness, runner, and application failures. Do not reduce production callback size from these results alone.
+
+### Windows finding, 01:38 ART
+- Job [154048756330](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49977004475/job/154048756330) finished with 68 pass, 1 fail, 2 ignored. The failing test, `local::tests::summarizes_discovered_folders_to_top_music_dirs`, compared hard-coded Unix path separators with native Windows path joins. All other core tests passed, so the failure identifies a test-portability defect, not a demonstrated application failure.
+- Nemotron free reviewed this finding (gen-1797482340-BLGgv4lntFWrRT0GCq4R). Its suggested function call did not match the real signature; independently corrected it. New `windows-local-path-test.patch` changes only the test fixture and expected paths, with native joins and the same ordered dedup assertion, not product behavior. `git apply --check` passed locally. Updated Windows workflow will rerun all core tests. No assertion was removed or skipped.
