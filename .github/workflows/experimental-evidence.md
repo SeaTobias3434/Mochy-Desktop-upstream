@@ -26,3 +26,14 @@ Keep production buffer selection unchanged until callback overhead, sustained PC
 
 ## Still needed
 Full app music queue and streaming under real network disruption, paired bidirectional handoff, hardware/driver-specific tests, audible endpoint measurements. Debug and release APK lifecycle metrics are not direct performance comparisons.
+
+## Iteration checkpoint — 01:38 ART, 17 Dec
+- Earlier virtual PCM run [49968690016](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49968690016) passed; n=20 ACK median/p95/max 20.143/20.184/20.197 ms.
+- [9098542](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/commit/9098542560fd266f465403b2cbb65717f48a600f): adds virtual PCM sustained-playback, queue and invalid-file recovery checks, CPU/RSS instrumentation, and Windows compile/test jobs.
+- [49977005025](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49977005025), job 154048757886: extended PCM matrix in progress.
+- [49977004475](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49977004475), jobs 154048755767/native and 154048756330/core: Windows regression in progress.
+- 49976791782: core job 154048064070 completed successfully; native 154048063990 and official Android 154048063674 still running.
+- 49976791805: patched Android job 154048063410 still building. Verify logs before concluding that the instrumentation suite runs successfully.
+- Free Nemotron Ultra was consulted (generation gen-1797481939-tAD9qQmhcLcSVODW21re); its response was truncated. X11 dependency and lifecycle-testing suggestions were independently checked; unverified thresholds were not adopted.
+
+Next iteration: inspect these exact jobs before rerunning or changing the patches. Investigate any failures and distinguish test harness, runner, and application failures. Do not reduce production callback size from these results alone.
