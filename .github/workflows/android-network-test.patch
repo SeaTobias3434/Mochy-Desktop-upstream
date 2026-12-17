@@ -1,0 +1,230 @@
+--- /dev/null
++++ b/app/src/androidTest/kotlin/com/mochyy/mochymusic/playback/NetworkRangeInstrumentedTest.kt
+@@ -0,0 +1,227 @@
++package com.mochyy.mochymusic.playback
++
++import android.net.Uri
++import android.os.SystemClock
++import androidx.media3.common.C
++import androidx.media3.common.MediaItem
++import androidx.media3.common.util.UnstableApi
++import androidx.media3.datasource.DataSource
++import androidx.media3.datasource.DataSpec
++import androidx.media3.datasource.okhttp.OkHttpDataSource
++import androidx.media3.exoplayer.ExoPlayer
++import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import java.io.ByteArrayOutputStream
++import java.io.Closeable
++import java.io.IOException
++import java.net.InetAddress
++import java.net.Proxy
++import java.net.ServerSocket
++import java.net.SocketException
++import java.nio.ByteBuffer
++import java.nio.ByteOrder
++import java.util.Collections
++import java.util.concurrent.atomic.AtomicBoolean
++import java.util.concurrent.atomic.AtomicReference
++import kotlin.math.PI
++import kotlin.math.sin
++import okhttp3.OkHttpClient
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++
++@UnstableApi
++@RunWith(AndroidJUnit4::class)
++class NetworkRangeInstrumentedTest {
++    // Real HTTP sockets, explicitly loopback-only. No network policy changes or external server.
++    private class RangeServer(private val content: ByteArray, cutFirst: Boolean = false) : Closeable {
++        private val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
++        val port = server.localPort
++        private val cut = AtomicBoolean(cutFirst)
++        val wasCut = AtomicBoolean(false)
++        private val ranges = Collections.synchronizedList(mutableListOf<Pair<Int, Int>>())
++        private val failure = AtomicReference<Throwable?>()
++        private val worker = Thread {
++            try {
++                while (!server.isClosed) {
++                    val socket = server.accept()
++                    socket.use {
++                        it.soTimeout = 5000
++                        val reader = it.getInputStream().bufferedReader(Charsets.US_ASCII)
++                        val request = reader.readLine() ?: return@use
++                        if (!request.startsWith("GET ")) return@use
++                        var range: String? = null
++                        while (true) {
++                            val line = reader.readLine() ?: break
++                            if (line.isEmpty()) break
++                            if (line.startsWith("Range:", ignoreCase = true)) range = line.substringAfter(':').trim()
++                        }
++                        val match = range?.let { value -> Regex("bytes=(\\d+)-(\\d*)").matchEntire(value) }
++                        val start = match?.groupValues?.get(1)?.toInt() ?: 0
++                        val end = minOf(content.lastIndex, match?.groupValues?.get(2)?.toIntOrNull() ?: content.lastIndex)
++                        val out = it.getOutputStream()
++                        if (start !in 0..content.lastIndex || end < start) {
++                            out.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
++                            out.flush()
++                            return@use
++                        }
++                        ranges.add(start to end)
++                        val length = end - start + 1
++                        val partial = if (match != null) "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes $start-$end/${content.size}\r\n" else "HTTP/1.1 200 OK\r\n"
++                        try {
++                            out.write((partial + "Content-Type: audio/wav\r\nContent-Length: $length\r\nConnection: close\r\n\r\n").toByteArray(Charsets.US_ASCII))
++                            val truncate = cut.compareAndSet(true, false)
++                            val written = if (truncate) maxOf(1, length / 2) else length
++                            out.write(content, start, written)
++                            out.flush()
++                            if (truncate) wasCut.set(true)
++                            // With cut=true this closes before declared Content-Length, a real transport failure.
++                        } catch (_: SocketException) {
++                            // A player can cancel an in-flight request during a seek.
++                        }
++                    }
++                }
++            } catch (t: Throwable) {
++                if (!server.isClosed) failure.set(t)
++            }
++        }.apply { isDaemon = true; start() }
++
++        fun requested(): List<Pair<Int, Int>> = synchronized(ranges) { ranges.toList() }
++        override fun close() {
++            server.close()
++            worker.join(6000)
++            assertFalse("HTTP test server still running", worker.isAlive)
++            failure.get()?.let { throw AssertionError("HTTP fixture failed", it) }
++        }
++    }
++
++    private fun sourceFactory(server: RangeServer, chunkBytes: Long): DataSource.Factory {
++        val client = OkHttpClient.Builder()
++            .proxy(Proxy.NO_PROXY)
++            .retryOnConnectionFailure(false)
++            .addInterceptor { chain ->
++                val original = chain.request()
++                // The production range wrapper recognizes the clen parameter on googlevideo hosts.
++                // Rewrite BEFORE any networking; the only connection is to the local fixture.
++                check(original.url.host == "probe.googlevideo.com")
++                chain.proceed(original.newBuilder().url(original.url.newBuilder()
++                    .scheme("http").host("127.0.0.1").port(server.port).build()).build())
++            }.build()
++        return ChunkedStreamDataSource.Factory(OkHttpDataSource.Factory(client), chunkBytes)
++    }
++
++    private fun uri(size: Int) = Uri.parse("http://probe.googlevideo.com/fixture.wav?clen=$size")
++    private fun spec(size: Int, position: Long = 0) =
++        DataSpec.Builder().setUri(uri(size)).setPosition(position).build()
++
++    private fun drain(source: DataSource, bytes: ByteArrayOutputStream) {
++        val chunk = ByteArray(97)
++        while (true) {
++            val count = source.read(chunk, 0, chunk.size)
++            if (count == C.RESULT_END_OF_INPUT) return
++            assertTrue("read did not advance", count > 0)
++            bytes.write(chunk, 0, count)
++        }
++    }
++
++    @Test
++    fun rangedResponsesReturnExactlyTheOriginalBytes() {
++        val payload = ByteArray(1024) { (it % 251).toByte() }
++        RangeServer(payload).use { server ->
++            val source = sourceFactory(server, 256).createDataSource()
++            val actual = ByteArrayOutputStream()
++            try {
++                assertEquals(payload.size.toLong(), source.open(spec(payload.size)))
++                drain(source, actual)
++            } finally { source.close() }
++            assertArrayEquals(payload, actual.toByteArray())
++            assertEquals(listOf(0 to 255, 256 to 511, 512 to 767, 768 to 1023), server.requested())
++        }
++    }
++
++    @Test
++    fun disconnectedResponseNeverBecomesSilentTruncationAndCanResume() {
++        val payload = ByteArray(1024) { (it % 251).toByte() }
++        RangeServer(payload, cutFirst = true).use { server ->
++            val factory = sourceFactory(server, 256)
++            val actual = ByteArrayOutputStream()
++            var error = false
++            val first = factory.createDataSource()
++            try {
++                first.open(spec(payload.size))
++                drain(first, actual)
++            } catch (_: IOException) {
++                error = true
++            } finally { first.close() }
++            assertTrue(server.wasCut.get())
++            if (error) {
++                val offset = actual.size()
++                assertTrue("failure unexpectedly arrived after all bytes", offset < payload.size)
++                val resumed = factory.createDataSource()
++                try {
++                    assertEquals((payload.size - offset).toLong(), resumed.open(spec(payload.size, offset.toLong())))
++                    drain(resumed, actual)
++                } finally { resumed.close() }
++                assertTrue(server.requested().drop(1).any { it.first == offset })
++            }
++            assertArrayEquals("no lost, duplicated or truncated bytes", payload, actual.toByteArray())
++            assertTrue(server.requested().size > 1)
++        }
++    }
++
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++    private fun <T> main(block: () -> T): T {
++        val result = AtomicReference<Result<T>>()
++        instrumentation.runOnMainSync { result.set(runCatching(block)) }
++        return result.get().getOrThrow()
++    }
++    private fun eventually(label: String, check: () -> Boolean) {
++        val deadline = SystemClock.elapsedRealtime() + 20000
++        while (SystemClock.elapsedRealtime() < deadline) {
++            if (main(check)) return
++            Thread.sleep(50)
++        }
++        fail("Timed out: $label")
++    }
++
++    private fun wav(): ByteArray {
++        val rate = 16000; val frames = rate * 12
++        val b = ByteBuffer.allocate(44 + frames * 2).order(ByteOrder.LITTLE_ENDIAN)
++        b.put("RIFF".toByteArray()); b.putInt(36 + frames * 2)
++        b.put("WAVEfmt ".toByteArray()); b.putInt(16); b.putShort(1); b.putShort(1)
++        b.putInt(rate); b.putInt(rate * 2); b.putShort(2); b.putShort(16)
++        b.put("data".toByteArray()); b.putInt(frames * 2)
++        repeat(frames) { i -> b.putShort((sin(2.0 * PI * 440.0 * i / rate) * 1500).toInt().toShort()) }
++        return b.array()
++    }
++
++    @Test
++    fun realMedia3PlayerPlaysAndSeeksAcrossRangedHttpFixture() {
++        val payload = wav()
++        RangeServer(payload).use { server ->
++            val player = main {
++                ExoPlayer.Builder(instrumentation.targetContext)
++                    .setMediaSourceFactory(DefaultMediaSourceFactory(sourceFactory(server, 65536)))
++                    .build()
++            }
++            try {
++                main {
++                    player.setMediaItem(MediaItem.Builder().setUri(uri(payload.size)).setMediaId("ranged-fixture").build())
++                    player.prepare(); player.play()
++                }
++                eventually("HTTP WAV playing") {
++                    player.playerError?.let { throw AssertionError("player error", it) }
++                    player.isPlaying && player.currentPosition >= 300
++                }
++                main { player.seekTo(5000L) }
++                eventually("HTTP WAV resumed after seek") {
++                    player.playerError?.let { throw AssertionError("player error", it) }
++                    player.isPlaying && player.currentPosition in 5200L..9000L
++                }
++                main { assertEquals("ranged-fixture", player.currentMediaItem?.mediaId) }
++                assertTrue("expected multiple ranged HTTP requests", server.requested().size >= 2)
++            } finally { main { player.release() } }
++        }
++    }
++}

@@ -1,0 +1,22 @@
+--- a/native/src/backend.rs
++++ b/native/src/backend.rs
+@@ -2082,6 +2082,19 @@
+ // pours one ranged answer into the buffer from where the download got to
+ async fn take_answer(mut response: reqwest::Response, buffer: &Arc<StreamBuffer>, at: &mut u64, total: &mut Option<u64>) -> Taken {
++    // A resumed partial response has to begin at the requested byte; otherwise
++    // appending it would splice unrelated or duplicate bytes into the decoder.
++    // Keep the existing 200 fallback and behavior for servers without a parseable range.
++    if response.status().as_u16() == 206 {
++        let range_start = response.headers().get("content-range")
++            .and_then(|v| v.to_str().ok())
++            .and_then(|v| v.strip_prefix("bytes "))
++            .and_then(|v| v.split_once('-'))
++            .and_then(|(start, _)| start.parse::<u64>().ok());
++        if range_start.is_some_and(|start| start != *at) {
++            return Taken::Stop;
++        }
++    }
+     // the content range header says the whole size, and a plain 200 means the server sent everything at once
+     let from_range = response.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|t| t.parse::<u64>().ok());
+     let size = from_range.or(if *at == 0 { response.content_length() } else { None });
+     match (*total, size) {

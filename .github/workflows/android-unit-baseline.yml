@@ -49,7 +49,14 @@ jobs:
             keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
           fi
           chmod +x gradlew
-          ./gradlew :app:testUniversalFossDebugUnitTest --no-configuration-cache --console=plain
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew :app:testUniversalFossDebugUnitTest --no-configuration-cache --console=plain 2>&1 | tee /tmp/mochy-pristine-gradle.log; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -Eq '429|Too Many Requests|503 Service Unavailable' /tmp/mochy-pristine-gradle.log; then exit 1; fi
+            sleep "$((attempt * 45))"
+          done
       - name: Summarize actual test XML even if the test task fails
         if: ${{ !cancelled() }}
         working-directory: android
