@@ -1,0 +1,30 @@
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/ui/player/LyricsGlowLine.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/ui/player/LyricsGlowLine.kt
+@@ -921,15 +921,18 @@
+ """
+ 
+ 
+-// unit width dst in gradient reused on every karaoke frame to avoid per frame brush allocations
+-private val KaraokeEdgeFadePaint = android.graphics.Paint().apply {
+-    shader = android.graphics.LinearGradient(
+-        0f, 0f, 1f, 0f,
+-        android.graphics.Color.BLACK,
+-        android.graphics.Color.TRANSPARENT,
+-        android.graphics.Shader.TileMode.CLAMP,
+-    )
+-    xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
++// Allocate only when drawing: pure karaoke timing code must not initialize Android graphics.
++// Reuse the unit width dst in gradient on every karaoke frame to avoid per-frame brush allocations.
++private val KaraokeEdgeFadePaint by lazy {
++    android.graphics.Paint().apply {
++        shader = android.graphics.LinearGradient(
++            0f, 0f, 1f, 0f,
++            android.graphics.Color.BLACK,
++            android.graphics.Color.TRANSPARENT,
++            android.graphics.Shader.TileMode.CLAMP,
++        )
++        xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN)
++    }
+ }
+ 
+ // where the sweep is for a caller that has to follow it, written from draw so reading it costs nothing

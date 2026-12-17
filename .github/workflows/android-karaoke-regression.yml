@@ -1,0 +1,96 @@
+name: Android karaoke initialization regression
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/android-karaoke-regression.yml', '.github/workflows/android-karaoke-lazy-paint.patch']
+permissions:
+  contents: read
+jobs:
+  karaoke-baseline-and-candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: realidkroo/Mochy-Music
+          ref: 5f2a6b257c1fd022ddb42bd2151ee622e1539e0f
+          path: android
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install required platform and NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "SDK root: $SDK_ROOT"
+          ls -l "$SDK_ROOT/platforms" || true
+          SDK="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK" ]; then SDK="$(command -v sdkmanager)"; fi
+          "$SDK" --install --channel=3 'platforms;android-37.0' 'ndk;27.0.12077973'
+          test -f "$SDK_ROOT/platforms/android-37.0/android.jar"
+          cat "$SDK_ROOT/platforms/android-37.0/source.properties"
+          # Keep the original app and module SDK declarations. AGP resolves API 37 from its platform metadata.
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Reproduce the initialization failure using original upstream code
+        working-directory: android
+        run: |
+          test -z "$(git status --porcelain)"
+          git log -1 --format='%H'
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+          fi
+          chmod +x gradlew
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew :app:testUniversalFossDebugUnitTest --tests '*ShareKaraokeAndCardOnlyTest' --no-configuration-cache --console=plain 2>&1 | tee /tmp/mochy-karaoke-baseline.log; then
+              echo 'Unexpected baseline pass; stop without classifying a fix.'
+              exit 1
+            fi
+            if [ "$attempt" = 3 ] || ! grep -Eq '429|Too Many Requests|503 Service Unavailable' /tmp/mochy-karaoke-baseline.log; then break; fi
+            sleep "$((attempt * 45))"
+          done
+          python3 - <<'PYTEST'
+          import pathlib, xml.etree.ElementTree as ET
+          reports = list(pathlib.Path("app/build/test-results/testUniversalFossDebugUnitTest").glob("*ShareKaraokeAndCardOnlyTest.xml"))
+          assert len(reports) == 1, "Baseline test XML missing: infrastructure or build failure"
+          report = ET.parse(reports[0]).getroot()
+          failures = report.findall(".//failure")
+          for f in failures:
+              print("KARAOKE_BASELINE_FAILURE", f.get("message"))
+              print(f.text or "")
+          assert int(report.get("tests", "0")) == 6
+          assert len(failures) == 3, "Unexpected failure count"
+          assert any("android.graphics.Paint" in (f.text or "") for f in failures), "No concrete Android Paint initializer in stack"
+          assert all("ExceptionInInitializerError" in (f.text or "") or "NoClassDefFoundError" in (f.text or "") for f in failures)
+          print("KARAOKE_BASELINE: confirmed paint initialization error")
+          PYTEST
+      - name: Apply minimal deferred Paint initialization and rerun all six original tests
+        working-directory: android
+        run: |
+          git apply --check ../.github/workflows/android-karaoke-lazy-paint.patch
+          git apply ../.github/workflows/android-karaoke-lazy-paint.patch
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew :app:testUniversalFossDebugUnitTest --tests '*ShareKaraokeAndCardOnlyTest' --no-configuration-cache --console=plain 2>&1 | tee /tmp/mochy-karaoke-candidate.log; then break; fi
+            if [ "$attempt" = 3 ] || ! grep -Eq '429|Too Many Requests|503 Service Unavailable' /tmp/mochy-karaoke-candidate.log; then exit 1; fi
+            sleep "$((attempt * 45))"
+          done
+          python3 - <<'PYTEST'
+          import pathlib, xml.etree.ElementTree as ET
+          reports = list(pathlib.Path("app/build/test-results/testUniversalFossDebugUnitTest").glob("*ShareKaraokeAndCardOnlyTest.xml"))
+          assert len(reports) == 1, "Missing candidate test XML"
+          report = ET.parse(reports[0]).getroot()
+          print("KARAOKE_CANDIDATE", report.attrib)
+          assert int(report.get("tests", "0")) == 6
+          assert all(int(report.get(k, "0")) == 0 for k in ("failures", "errors", "skipped"))
+          PYTEST
