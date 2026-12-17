@@ -1,0 +1,49 @@
+name: Integrated Desktop candidate regression
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/desktop-integrated-candidate.yml', '.github/workflows/desktop-integrated-windows-smoke.ps1']
+permissions:
+  contents: read
+jobs:
+  integrated-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Linux graphical and audio prerequisites
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libasound2-dev libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libvulkan-dev mesa-vulkan-drivers xvfb xdotool dbus-x11 fonts-dejavu-core
+      - name: Apply all verified experimental patches and use the native HTTP test module
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git checkout-index -a -f
+          for patch in desktop-latency same-callback-ack windows-local-path-test desktop-stream-cancel-tests desktop-stream-cancel-fix desktop-range-offset-fix; do
+            git apply --check ".github/workflows/$patch.patch"
+            git apply ".github/workflows/$patch.patch"
+          done
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("native/src/backend.rs")
+          test = Path(".github/workflows/desktop-range-http-tests.rs").read_text()
+          test = test.replace("use crate::stream::Reader;", "use crate::audio::stream::Reader;")
+          p.write_text(p.read_text() + "\n#[cfg(test)]\nmod range_http_regressions {\n" + test + "\n}\n")
+          PY
+      - name: Actual complete native regression suite
+        run: cargo test --locked --manifest-path native/Cargo.toml --all-targets
+      - name: Build executable
+        run: cargo build --locked --manifest-path native/Cargo.toml --bin mochy-native
+      - name: Linux visible window and resize smoke
+        if: runner.os == 'Linux'
+        run: xvfb-run -a dbus-run-session -- bash .github/workflows/desktop-general-smoke.sh "$PWD/native/target/debug/mochy-native"
+      - name: Windows startup and window diagnostic
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/workflows/desktop-integrated-windows-smoke.ps1

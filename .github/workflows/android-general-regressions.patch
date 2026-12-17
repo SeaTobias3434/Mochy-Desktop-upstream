@@ -1,0 +1,51 @@
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/modules/security/ModuleSandbox.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/modules/security/ModuleSandbox.kt
+@@ -210,7 +210,7 @@
+ 
+     // screens where module backgrounds and overlays must never appear
+     private val SensitivePrefixes = setOf(
+-        "login", "youtube_sync", "backup", "proxy_settings", "cipher_settings",
++        "login", "youtube_login", "youtube_sync", "backup", "proxy_settings", "cipher_settings",
+         "account_import", "import_sync", "import_providers", "import_tunemymusic", "import_progress",
+         "integrations_settings", "discord", "scrobble_service", "setup", "dev_playground", "experimental_settings",
+         "playback_diagnostics", "modules", "module", "module_browser",
+--- a/app/src/test/kotlin/com/mochyy/mochymusic/modules/security/ModuleSecurityTest.kt
++++ b/app/src/test/kotlin/com/mochyy/mochymusic/modules/security/ModuleSecurityTest.kt
+@@ -293,6 +293,9 @@
+         }
+ 
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("youtube_login"))
++        assertTrue(SafeModuleRoutes.isSensitiveRoute("youtube_login?source=fixture"))
++        assertTrue(SafeModuleRoutes.isSensitiveRoute("YOUTUBE_LOGIN"))
++        assertNull(SafeModuleRoutes.sanitize("youtube_login?source=fixture"))
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("backup"))
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("proxy_settings"))
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("modules"))
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixPlanner.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/crossmix/CrossmixPlanner.kt
+@@ -162,12 +162,12 @@
+             // overlapping styles lock the beat when tempos allow, hand-over styles only need the next downbeat on the outgoing one's
+             val locked = tempo != null && (style.needsBeatMatch || !style.entersAtEnd)
+             for (length in style.lengths) {
+-                // overlaps stay short: long ones only for two calm songs that lock together, or when the listener asked for long
+-                if (!style.entersAtEnd && !overlapFits(length, length * outGrid.periodMs, tempo != null, calmMatch, settings)) continue
+                 val swap = style.swapAt(length)
+                 for (exit in exits) {
+                     // the hand-over sits on one of this song's bars, counted on the beats fitted around it, and the whole move fits in its last 30 s
+                     val period = exit.grid.periodMs
++                    // Use the actual exit's beat period, not the earlier estimate.
++                    if (!style.entersAtEnd && !overlapFits(length, length * period, tempo != null, calmMatch, settings)) continue
+                     val start = (exit.swapMs - swap * period).toLong()
+                     val end = (start + length * period).toLong()
+                     if (start < windowStart || end > naturalEnd - 150L) continue
+@@ -175,6 +175,10 @@
+                     val landing = pickLanding(style, out, inc, exit.swapMs, swap, period, tempo, locked, outVoice, inVoice, latestLanding) ?: continue
+                     val match = if (locked) beatMatch(inc!!, landing.timeMs, tempo!!, period, maxSpeedUp) else null
+                     if (style.needsBeatMatch && match == null) continue
++                    // A possible tempo match can fail at this landing. Do not allow
++                    // the longer matched overlap in the resulting unmatched plan.
++                    if (!style.entersAtEnd && match == null && tempo != null &&
++                        !overlapFits(length, length * period, false, false, settings)) continue
+                     val inBeat = match?.inBeatMs ?: period
+                     // heard from the start of a blend, or from the hand-over for a drop; up to a bar of silent run-up before that, so the beat is locked before anyone hears it
+                     val heardFrom = if (style.entersAtEnd) length.toFloat() else 0f
