@@ -1,0 +1,92 @@
+--- a/core/src/link/mod.rs
++++ b/core/src/link/mod.rs
+@@ -73,21 +73,55 @@
+ 
+ // one ranged answer written onto the end of a copy, a server that ignored the range sent the file from its start so what's already here is skipped
+ async fn write_piece(mut answer: reqwest::Response, file: &mut tokio::fs::File, at: &mut u64, total: &mut Option<u64>) -> Result<(), String> {
+-    let from_range = answer.headers().get("content-range").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit('/').next()).and_then(|t| t.parse::<u64>().ok());
++    let invalid = || "The phone sent an inconsistent file range. Try copying the song again.".to_string();
++    let status = answer.status().as_u16();
++    let length = answer.content_length();
++    let (declared_total, limit) = if status == 206 {
++        let range = answer.headers().get("content-range").and_then(|v| v.to_str().ok()).ok_or_else(invalid)?;
++        let (span, size) = range.strip_prefix("bytes ").and_then(|v| v.split_once('/')).ok_or_else(invalid)?;
++        let (start, end) = span.split_once('-').ok_or_else(invalid)?;
++        let start = start.parse::<u64>().map_err(|_| invalid())?;
++        let end = end.parse::<u64>().map_err(|_| invalid())?;
++        let limit = end.checked_add(1).ok_or_else(invalid)?;
++        let size = if size == "*" { None } else { Some(size.parse::<u64>().map_err(|_| invalid())?) };
++        if start != *at || end < start || size.or(*total).is_some_and(|n| limit > n) ||
++            length.is_some_and(|n| n != limit - start) {
++            return Err(invalid());
++        }
++        (size, Some(limit))
++    } else if status == 200 {
++        (length, length.or(*total))
++    } else {
++        return Err(invalid());
++    };
++    if declared_total.is_some_and(|n| n < *at || total.is_some_and(|old| old != n)) {
++        return Err(invalid());
++    }
+     if total.is_none() {
+-        *total = from_range.or(answer.content_length());
++        *total = declared_total;
+     }
+-    let mut skip = if answer.status().as_u16() == 200 { *at } else { 0 };
++    let mut skip = if status == 200 { *at } else { 0 };
++    // A socket failure may leave useful bytes: preserve that prefix and retry from the exact offset.
+     while let Ok(Some(bytes)) = answer.chunk().await {
+         let drop_n = skip.min(bytes.len() as u64) as usize;
+         skip -= drop_n as u64;
+         let fresh = &bytes[drop_n..];
++        let next = at.checked_add(fresh.len() as u64).ok_or_else(invalid)?;
++        if limit.or(*total).is_some_and(|n| next > n) {
++            return Err(invalid());
++        }
+         file.write_all(fresh).await.map_err(|_| "Couldn't save the song. Check there's space on this computer.")?;
+-        *at += fresh.len() as u64;
++        *at = next;
+     }
+     Ok(())
+ }
+ 
++// A range rejection is only EOF when the saved length actually equals the advertised resource size.
++fn copy_range_eof(content_range: Option<&str>, at: u64, total: Option<u64>) -> bool {
++    let announced = content_range.and_then(|s| s.strip_prefix("bytes */")).and_then(|n| n.parse::<u64>().ok());
++    at > 0 && announced == Some(at) && total.is_none_or(|n| n == at)
++}
++
+ fn now_ms() -> i64 {
+     chrono::Utc::now().timestamp_millis()
+ }
+@@ -2351,8 +2385,10 @@
+                         return Err(e);
+                     }
+                 }
+-                // asked past the end of a file whose size never came, so it's all here
+-                Ok(answer) if answer.status().as_u16() == 416 && at > 0 => break,
++                // A 416 may also mean the requested resource changed or the copy is incomplete.
++                Ok(answer) if answer.status().as_u16() == 416 && copy_range_eof(
++                    answer.headers().get("content-range").and_then(|v| v.to_str().ok()), at, total
++                ) => break,
+                 Ok(answer) if matches!(answer.status().as_u16(), 403 | 404) => {
+                     if let Some((_, part, _)) = &copy {
+                         let _ = tokio::fs::remove_file(part).await;
+@@ -2794,6 +2830,16 @@
+     use std::net::Ipv4Addr;
+ 
+     #[test]
++    fn copy_range_eof_requires_exact_size() {
++        assert!(copy_range_eof(Some("bytes */6"), 6, None));
++        assert!(copy_range_eof(Some("bytes */6"), 6, Some(6)));
++        assert!(!copy_range_eof(Some("bytes */6"), 3, Some(6)));
++        assert!(!copy_range_eof(Some("bytes */3"), 3, Some(6)));
++        assert!(!copy_range_eof(None, 3, None));
++        assert!(!copy_range_eof(Some("bytes */0"), 0, None));
++    }
++
++    #[test]
+     fn lan_ipv4_ranking_excludes_loopback_link_local_and_demotes_cgnat() {
+         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(127, 0, 0, 1)), None);
+         assert_eq!(mdns::rank_ipv4(Ipv4Addr::new(169, 254, 10, 2)), None);

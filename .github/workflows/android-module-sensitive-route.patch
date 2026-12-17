@@ -1,0 +1,23 @@
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/modules/security/ModuleSandbox.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/modules/security/ModuleSandbox.kt
+@@ -210,7 +210,7 @@
+ 
+     // screens where module backgrounds and overlays must never appear
+     private val SensitivePrefixes = setOf(
+-        "login", "youtube_sync", "backup", "proxy_settings", "cipher_settings",
++        "login", "youtube_login", "youtube_sync", "backup", "proxy_settings", "cipher_settings",
+         "account_import", "import_sync", "import_providers", "import_tunemymusic", "import_progress",
+         "integrations_settings", "discord", "scrobble_service", "setup", "dev_playground", "experimental_settings",
+         "playback_diagnostics", "modules", "module", "module_browser",
+--- a/app/src/test/kotlin/com/mochyy/mochymusic/modules/security/ModuleSecurityTest.kt
++++ b/app/src/test/kotlin/com/mochyy/mochymusic/modules/security/ModuleSecurityTest.kt
+@@ -293,6 +293,9 @@
+         }
+ 
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("youtube_login"))
++        assertTrue(SafeModuleRoutes.isSensitiveRoute("youtube_login?source=fixture"))
++        assertTrue(SafeModuleRoutes.isSensitiveRoute("YOUTUBE_LOGIN"))
++        assertNull(SafeModuleRoutes.sanitize("youtube_login?source=fixture"))
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("backup"))
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("proxy_settings"))
+         assertTrue(SafeModuleRoutes.isSensitiveRoute("modules"))
