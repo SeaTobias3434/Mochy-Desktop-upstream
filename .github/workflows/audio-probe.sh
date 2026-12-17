@@ -94,7 +94,8 @@ fn main() {
         if startup.elapsed()>Duration::from_secs(12) {
             panic!("decoder never played audio; stalled={} stats={:?} buffering={} {}",p.output_stalled(),p.stats(),p.buffering(),p.probe_state());
         }
-        p.keep_output_alive();
+        // Avoid automatic default-device switching during this explicit device test.
+        if std::env::var("PROBE_DEVICE").is_err() { p.keep_output_alive(); }
         thread::sleep(Duration::from_millis(20));
     }
     eprintln!("Audio started: {:?}",p.stats());
@@ -167,11 +168,10 @@ else
 from pathlib import Path
 p=Path("native/src/audio/output.rs")
 s=p.read_text()
-s=s.replace("    let stream = device
-        .build_output_stream::<f32, _, _>(supported.config(), callback, errors, None)", "    let mut config = supported.config();
-    config.buffer_size = cpal::BufferSize::Fixed(480);
-    let stream = device
-        .build_output_stream::<f32, _, _>(config, callback, errors, None)")
+old = ".build_output_stream::<f32, _, _>(supported.config(), callback, errors, None)"
+new = ".build_output_stream::<f32, _, _>({ let mut c = supported.config(); c.buffer_size = cpal::BufferSize::Fixed(480); c }, callback, errors, None)"
+assert old in s
+s=s.replace(old,new,1)
 p.write_text(s)
 PYBUF
     PROBE_DEVICE=alsa:pulse cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav

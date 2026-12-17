@@ -38,6 +38,7 @@ jobs:
           test -f "$SDK_ROOT/platforms/android-37.0/android.jar"
           cat "$SDK_ROOT/platforms/android-37.0/source.properties"
           # Keep the original app and module SDK declarations. AGP resolves API 37 from its platform metadata.
+      - uses: gradle/actions/setup-gradle@v4
       - name: Apply and build the Android patch
         working-directory: android
         run: |
@@ -48,7 +49,14 @@ jobs:
             keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
           fi
           chmod +x gradlew
-          ./gradlew assembleUniversalFossDebug --no-configuration-cache --console=plain --warning-mode summary
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew assembleUniversalFossDebug --no-configuration-cache --console=plain --warning-mode summary 2>&1 | tee /tmp/mochy-gradle.log; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -Eq '429|Too Many Requests|503 Service Unavailable' /tmp/mochy-gradle.log; then exit 1; fi
+            sleep "$((attempt * 45))"
+          done
           find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print
           cp "$(find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print -quit)" /tmp/mochy-patched.apk
       - name: Enable KVM
