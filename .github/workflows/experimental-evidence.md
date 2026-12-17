@@ -41,3 +41,18 @@ Next iteration: inspect these exact jobs before rerunning or changing the patche
 ### Windows finding, 01:38 ART
 - Job [154048756330](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49977004475/job/154048756330) finished with 68 pass, 1 fail, 2 ignored. The failing test, `local::tests::summarizes_discovered_folders_to_top_music_dirs`, compared hard-coded Unix path separators with native Windows path joins. All other core tests passed, so the failure identifies a test-portability defect, not a demonstrated application failure.
 - Nemotron free reviewed this finding (gen-1797482340-BLGgv4lntFWrRT0GCq4R). Its suggested function call did not match the real signature; independently corrected it. New `windows-local-path-test.patch` changes only the test fixture and expected paths, with native joins and the same ordered dedup assertion, not product behavior. `git apply --check` passed locally. Updated Windows workflow will rerun all core tests. No assertion was removed or skipped.
+
+## Verified follow-up, 01:39 ART
+- [Windows retest 49977426862](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49977426862), commit c97def27400d9a61ef4efc6000ae653823a43053; core job 154050163264, native 154050162920. Queued/in progress, no result yet.
+- [Extended PCM run 49977005025](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49977005025/job/154048757886): success, 120 additional trials. All six configurations passed ordinary pause/resume/seek, real next-track queue transition, malformed-file error plus recovery, and sustained virtual PCM. 5 s observation per configuration, no quiet blocks or buffering samples, stable process RSS within each observation. Results:
+
+| Frames | ACK baseline median / p95 / max (ms) | ACK candidate median / p95 / max (ms) | CPU baseline / candidate (%) | RSS baseline / candidate (kB) | candidate callbacks in 5 s |
+|---:|---:|---:|---:|---:|---:|
+|480|20.142 / 20.215 / 20.330|14.825 / 15.899 / 15.905|3.39 / 3.59|15404 / 15056|753|
+|240|14.845 / 15.855 / 15.905|9.544 / 10.609 / 10.613|4.19 / 4.19|14996 / 15124|1506|
+|120|13.784 / 14.844 / 14.848|9.513 / 9.545 / 9.618|5.19 / 5.18|14976 / 15048|3012|
+
+The ACK candidate improves median at the same callback size by ~26%, ~36%, ~31% respectively. The 240-frame and 120-frame medians differ by just 0.031 ms, while the latter doubles observed callbacks and consumes ~1 percentage point more probe-process CPU. Prefer 240 as a further test configuration, not a production setting; CPU is a single 5 s observation per configuration in virtual Linux output, not app battery/whole-device CPU or acoustic handoff. No new production tuning applied.
+
+- [Official Android API29 baseline 49976791782](https://github.com/SeaTobias3434/Mochy-Desktop-upstream/actions/runs/49976791782/job/154048063674): success, cold starts 1816/1110/831 ms (median 1110, p95/max 1816); eight foreground resumes 98/48/59/53/49/51/71/67 ms (median 56, p95/max 98). Settled PSS 256725 kB before and 251344 kB after; no monotonic increase across the eight resumes, no detected app crash. Welcome-to-terms UI navigation passed, no acceptance. This is the official release baseline, not a patched APK or playback result. Short observations do not establish leak absence.
+- Linux core 154048064070: 69 passed, 2 ignored, confirmed. Native Linux and Android patched tests still running. Continue from actual logs rather than rerunning completed suites.
