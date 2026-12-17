@@ -1,0 +1,54 @@
+name: Desktop saved-file range Windows LF retest
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/desktop-copy-range-windows-retest.yml']
+permissions:
+  contents: read
+jobs:
+  core-file-copy:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply existing verified core patches and insert HTTP test module
+        shell: bash
+        run: |
+          git config core.autocrlf false
+          git checkout-index -a -f
+          for patch in desktop-latency same-callback-ack windows-local-path-test; do
+            git apply --check ".github/workflows/$patch.patch"
+            git apply ".github/workflows/$patch.patch"
+          done
+          python - <<'PYTEST'
+          from pathlib import Path
+          p = Path("core/src/link/mod.rs")
+          p.write_bytes((p.read_text() + '\n#[cfg(test)]\nmod copy_range_regressions {\n' + Path(".github/workflows/desktop-copy-http-tests.rs").read_text() + '\n}\n').encode('utf-8'))
+          PYTEST
+      - name: Require original source to reproduce actual wrong-byte HTTP responses
+        shell: bash
+        run: |
+          set -o pipefail
+          if cargo test --locked --manifest-path core/Cargo.toml --lib link::copy_range_regressions::rejects_ -- --nocapture 2>&1 | tee copy-baseline.log; then
+            echo 'Unexpected baseline pass'
+            exit 1
+          fi
+          # Fail on compilation/infrastructure, not just any nonzero test command.
+          for test in rejects_wrong_start rejects_changed_total rejects_malformed_range rejects_changed_full_length; do
+            grep -F "test link::copy_range_regressions::$test ... FAILED" copy-baseline.log
+          done
+          grep -F '4 failed' copy-baseline.log
+          echo 'COPY_BASELINE_REPRODUCED 4 invalid range responses were not rejected'
+      - name: Apply verified source-context patch
+        shell: bash
+        run: |
+          git apply --check .github/workflows/desktop-copy-range-fix.patch
+          git apply .github/workflows/desktop-copy-range-fix.patch
+      - name: All actual core regression tests including network and file integrity
+        run: cargo test --locked --manifest-path core/Cargo.toml --all-targets
