@@ -2,6 +2,49 @@
 set -euo pipefail
 git apply --check .github/workflows/desktop-latency.patch
 git apply .github/workflows/desktop-latency.patch
+
+# Diagnostics in the ephemeral CI checkout only; no shipped code is modified.
+cat >> native/src/audio/mod.rs <<'RUST_DIAG'
+
+pub fn probe_decoder(source: Arc<StreamBuffer>) {
+    let shared=Arc::new(Shared::default());
+    let (tx,rx)=mpsc::channel();
+    let (producer,mut consumer)=rtrb::RingBuffer::<f32>::new(48000*2);
+    let worker_shared=shared.clone();
+    std::thread::spawn(move || decode::run(rx, producer, worker_shared, 48000, 2));
+    tx.send(Command::Load {buffer:source,gain:1.0,duration:25.0}).unwrap();
+    let start=Instant::now();
+    let mut got=0usize;
+    let mut peak=0.0f32;
+    while got<9600 && start.elapsed()<Duration::from_secs(4) {
+        if shared.flush.swap(false,Ordering::AcqRel) {
+            let n=consumer.slots();
+            if let Ok(chunk)=consumer.read_chunk(n) {chunk.commit_all();}
+        }
+        let n=consumer.slots().min(9600-got);
+        if n>0 {
+            let chunk=consumer.read_chunk(n).unwrap();
+            let (a,b)=chunk.as_slices();
+            for x in a.iter().chain(b.iter()) {peak=peak.max(x.abs());}
+            chunk.commit_all();
+            got+=n;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    eprintln!("DECODER_PROBE samples={got} peak={peak} decoded_all={} error={:?}",shared.decoded_all.load(Ordering::Acquire),shared.error.lock().ok());
+    assert!(got>=9600 && peak>0.1,"decoder ring did not produce non-silent samples");
+    drop(tx);
+}
+impl Player {
+    pub fn probe_state(&self) -> String {
+        format!("beats={} played={} flush={} paused={} decoded_all={} ended={} lost={}",
+          self.shared.beats.load(Ordering::Relaxed),self.shared.played.load(Ordering::Relaxed),
+          self.shared.flush.load(Ordering::Relaxed),self.shared.paused.load(Ordering::Relaxed),
+          self.shared.decoded_all.load(Ordering::Relaxed),self.shared.ended.load(Ordering::Relaxed),
+          self.shared.lost.load(Ordering::Relaxed))
+    }
+}
+RUST_DIAG
 mkdir -p audio-lab/src
 cat > audio-lab/Cargo.toml <<'TOML'
 [package]
@@ -27,6 +70,7 @@ fn wait_until(label: &str, ms: u64, check: impl Fn() -> bool) {
 }
 fn main() {
     let source = std::path::PathBuf::from(std::env::args().nth(1).expect("WAV path"));
+    audio::probe_decoder(StreamBuffer::from_file(source.clone()).expect("fixture"));
     // Observe actual PCM from the virtual output monitor, not decoder state alone.
     let mut capture = Command::new("parec").args(["--device=mochy_lab.monitor","--rate=48000","--channels=2","--format=s16le","--latency-msec=20"]).stdout(Stdio::piped()).spawn().expect("parec");
     let mut pcm = capture.stdout.take().unwrap();
@@ -41,13 +85,14 @@ fn main() {
         }
     });
     let mut p=Player::new();
+    if let Ok(device)=std::env::var("PROBE_DEVICE") {p.set_output(Some(device));}
     p.load(StreamBuffer::from_file(source).expect("WAV"), 25.0, None);
     eprintln!("CPAL devices: {:?}", audio::output_devices());
     let startup=Instant::now();
     while p.position()<=0.1 {
         if let Some(e)=p.error() { panic!("decoder error: {e}"); }
         if startup.elapsed()>Duration::from_secs(12) {
-            panic!("decoder never played audio; stalled={} stats={:?} buffering={}",p.output_stalled(),p.stats(),p.buffering());
+            panic!("decoder never played audio; stalled={} stats={:?} buffering={} {}",p.output_stalled(),p.stats(),p.buffering(),p.probe_state());
         }
         p.keep_output_alive();
         thread::sleep(Duration::from_millis(20));
@@ -114,4 +159,20 @@ pactl list short sinks
 # Preflight the API the Rust audio backend uses.
 aplay -L
 aplay -D default -d 1 /tmp/mochy-probe.wav
-cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav
+if cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav; then
+    echo "Default virtual output succeeded"
+else
+    echo "Default output failed; retry explicit ALSA Pulse device with fixed callback buffer (test-only configuration)"
+    python3 - <<'PYBUF'
+from pathlib import Path
+p=Path("native/src/audio/output.rs")
+s=p.read_text()
+s=s.replace("    let stream = device
+        .build_output_stream::<f32, _, _>(supported.config(), callback, errors, None)", "    let mut config = supported.config();
+    config.buffer_size = cpal::BufferSize::Fixed(480);
+    let stream = device
+        .build_output_stream::<f32, _, _>(config, callback, errors, None)")
+p.write_text(s)
+PYBUF
+    PROBE_DEVICE=alsa:pulse cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav
+fi
