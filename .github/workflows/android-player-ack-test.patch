@@ -1,0 +1,199 @@
+--- a/app/src/main/kotlin/com/mochyy/mochymusic/link/LinkControlRoutes.kt
++++ b/app/src/main/kotlin/com/mochyy/mochymusic/link/LinkControlRoutes.kt
+@@ -222,28 +222,9 @@
+         var snapshot: JSONObject? = null
+         val deadline = SystemClock.elapsedRealtime() + 1_500L
+         val completed = onMainAndWait {
+-            val player = connection.player
+-            if (SystemClock.elapsedRealtime() > deadline ||
+-                player.currentMediaItem?.mediaId != song || player.currentMediaItemIndex != index) {
+-                return@onMainAndWait
+-            }
+-            val wasPlaying = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+-            connection.service.transport.cancel()
+-            player.pause()
+-            if (player.isPlaying || player.playWhenReady ||
+-                player.currentMediaItem?.mediaId != song || player.currentMediaItemIndex != index) {
+-                return@onMainAndWait
++            snapshot = pauseForLinkSnapshot(connection.player, song, index, token, deadline) {
++                connection.service.transport.cancel()
+             }
+-            snapshot = JSONObject()
+-                .put("ok", true)
+-                .put("handoffPauseAck", 1)
+-                .put("handoff", token)
+-                .put("songId", song)
+-                .put("index", index)
+-                .put("position", player.currentPosition.coerceAtLeast(0L))
+-                .put("wasPlaying", wasPlaying)
+-                .put("playing", false)
+-                .put("playWhenReady", false)
+         }
+         if (!completed) return LinkResponse.status(409)
+         return snapshot?.let { LinkResponse.json(it.toString()) } ?: LinkResponse.status(409)
+@@ -389,3 +370,36 @@
+         const val AppVolumeStep = 0.1f
+     }
+ }
++
++
++// The route calls this only on the player's application looper. Keep the
++// transport cancellation before the pause, and do not mutate stale requests.
++internal fun pauseForLinkSnapshot(
++    player: Player,
++    song: String,
++    index: Int,
++    token: String,
++    deadline: Long,
++    cancelTransport: () -> Unit,
++): JSONObject? {
++    if (song.isBlank() || index < 0 || token.isBlank() ||
++        SystemClock.elapsedRealtime() >= deadline ||
++        player.currentMediaItem?.mediaId != song || player.currentMediaItemIndex != index) return null
++
++    val wasPlaying = player.playWhenReady && player.playbackState != Player.STATE_ENDED
++    cancelTransport()
++    player.pause()
++    if (player.isPlaying || player.playWhenReady ||
++        player.currentMediaItem?.mediaId != song || player.currentMediaItemIndex != index) return null
++
++    return JSONObject()
++        .put("ok", true)
++        .put("handoffPauseAck", 1)
++        .put("handoff", token)
++        .put("songId", song)
++        .put("index", index)
++        .put("position", player.currentPosition.coerceAtLeast(0L))
++        .put("wasPlaying", wasPlaying)
++        .put("playing", false)
++        .put("playWhenReady", false)
++}
+--- /dev/null
++++ b/app/src/androidTest/kotlin/com/mochyy/mochymusic/link/PauseSnapshotInstrumentedTest.kt
+@@ -0,0 +1,126 @@
++package com.mochyy.mochymusic.link
++
++import android.os.SystemClock
++import android.net.Uri
++import androidx.media3.common.MediaItem
++import androidx.media3.common.Player
++import androidx.media3.exoplayer.ExoPlayer
++import androidx.test.ext.junit.runners.AndroidJUnit4
++import androidx.test.platform.app.InstrumentationRegistry
++import java.io.DataOutputStream
++import java.io.File
++import java.util.concurrent.atomic.AtomicInteger
++import java.util.concurrent.atomic.AtomicReference
++import kotlin.math.PI
++import kotlin.math.abs
++import kotlin.math.sin
++import org.junit.Assert.*
++import org.junit.Test
++import org.junit.runner.RunWith
++
++@RunWith(AndroidJUnit4::class)
++class PauseSnapshotInstrumentedTest {
++    private val instrumentation = InstrumentationRegistry.getInstrumentation()
++
++    private fun <T> onPlayerThread(block: () -> T): T {
++        val result = AtomicReference<Result<T>>()
++        instrumentation.runOnMainSync { result.set(runCatching(block)) }
++        return result.get().getOrThrow()
++    }
++
++    private fun eventually(label: String, timeoutMs: Long = 15_000, check: () -> Boolean) {
++        val deadline = SystemClock.elapsedRealtime() + timeoutMs
++        while (SystemClock.elapsedRealtime() < deadline) {
++            if (onPlayerThread(check)) return
++            Thread.sleep(50)
++        }
++        fail("Timed out: $label")
++    }
++
++    private fun fixture(name: String, hz: Double): File {
++        val file = File.createTempFile(name, ".wav", instrumentation.targetContext.cacheDir)
++        val rate = 16_000
++        val samples = rate * 20
++        DataOutputStream(file.outputStream().buffered()).use { out ->
++            fun leInt(n: Int) { out.writeInt(Integer.reverseBytes(n)) }
++            fun leShort(n: Int) { out.writeShort(java.lang.Short.reverseBytes(n.toShort()).toInt()) }
++            out.writeBytes("RIFF"); leInt(36 + samples * 2)
++            out.writeBytes("WAVEfmt "); leInt(16); leShort(1); leShort(1)
++            leInt(rate); leInt(rate * 2); leShort(2); leShort(16)
++            out.writeBytes("data"); leInt(samples * 2)
++            repeat(samples) { i -> leShort((sin(2.0 * PI * hz * i / rate) * 1500).toInt()) }
++        }
++        return file
++    }
++
++    @Test
++    fun realMedia3PlayerPauseSnapshotAndQueueRegression() {
++        val a = fixture("mochy-a", 440.0)
++        val b = fixture("mochy-b", 660.0)
++        val cancelCount = AtomicInteger()
++        val player = onPlayerThread { ExoPlayer.Builder(instrumentation.targetContext).build() }
++        try {
++            onPlayerThread {
++                player.setMediaItems(listOf(
++                    MediaItem.Builder().setMediaId("a").setUri(Uri.fromFile(a)).build(),
++                    MediaItem.Builder().setMediaId("b").setUri(Uri.fromFile(b)).build(),
++                ))
++                player.prepare()
++                player.play()
++            }
++            eventually("real local WAV playing") {
++                player.isPlaying && player.currentMediaItem?.mediaId == "a" && player.currentPosition >= 200
++            }
++            onPlayerThread {
++                val deadline = SystemClock.elapsedRealtime() + 5000
++                val cancel = { cancelCount.incrementAndGet(); Unit }
++                assertNull(pauseForLinkSnapshot(player, "wrong", 0, "bad", deadline, cancel))
++                assertNull(pauseForLinkSnapshot(player, "a", 1, "bad", deadline, cancel))
++                assertNull(pauseForLinkSnapshot(player, "a", 0, "bad", SystemClock.elapsedRealtime() - 1, cancel))
++                assertNull(pauseForLinkSnapshot(player, "a", 0, "", deadline, cancel))
++                assertEquals(0, cancelCount.get())
++                assertTrue(player.playWhenReady)
++                assertTrue(player.isPlaying)
++            }
++            val snapshot = onPlayerThread {
++                pauseForLinkSnapshot(player, "a", 0, "valid", SystemClock.elapsedRealtime() + 5000) {
++                    cancelCount.incrementAndGet()
++                } ?: error("valid pause was not acknowledged")
++            }
++            assertTrue(snapshot.getBoolean("ok"))
++            assertEquals(1, snapshot.getInt("handoffPauseAck"))
++            assertEquals("valid", snapshot.getString("handoff"))
++            assertEquals("a", snapshot.getString("songId"))
++            assertEquals(0, snapshot.getInt("index"))
++            assertTrue(snapshot.getBoolean("wasPlaying"))
++            assertFalse(snapshot.getBoolean("playing"))
++            assertFalse(snapshot.getBoolean("playWhenReady"))
++            assertEquals(1, cancelCount.get())
++            Thread.sleep(350)
++            onPlayerThread {
++                assertFalse(player.isPlaying)
++                assertFalse(player.playWhenReady)
++                assertTrue("position moved after pause", abs(player.currentPosition - snapshot.getLong("position")) <= 100)
++                val repeat = pauseForLinkSnapshot(player, "a", 0, "already-paused", SystemClock.elapsedRealtime() + 5000) {}
++                assertNotNull(repeat)
++                assertFalse(repeat!!.getBoolean("wasPlaying"))
++                player.seekTo(1, 4000)
++            }
++            eventually("seek while paused, second track") {
++                player.currentMediaItem?.mediaId == "b" && player.currentMediaItemIndex == 1 &&
++                    player.playbackState == Player.STATE_READY && abs(player.currentPosition - 4000) <= 250
++            }
++            onPlayerThread { player.play() }
++            eventually("second track resumed") { player.isPlaying && player.currentPosition >= 4200 }
++            onPlayerThread {
++                assertEquals(2, player.mediaItemCount)
++                assertNull(player.playerError)
++            }
++            println("ANDROID_MEDIA3_LOCAL_REGRESSION_PASS invalid/stale request, pause, snapshot, stable position, seek, queue, resume")
++        } finally {
++            onPlayerThread { player.release() }
++            a.delete()
++            b.delete()
++        }
++    }
++}
