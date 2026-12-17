@@ -29,6 +29,17 @@ jobs:
             git apply --check ".github/workflows/$patch.patch"
             git apply ".github/workflows/$patch.patch"
           done
+          # CI-only virtual sink setting. Both variants use the same fixed frame size;
+          # production/default selection is not changed in the repository or patch.
+          python3 - <<'PYBUF'
+          from pathlib import Path
+          p = Path("native/src/audio/output.rs")
+          s = p.read_text()
+          old = ".build_output_stream::<f32, _, _>(supported.config(), callback, errors, None)"
+          new = ".build_output_stream::<f32, _, _>({ let mut c = supported.config(); c.buffer_size = cpal::BufferSize::Fixed(240); c }, callback, errors, None)"
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new, 1))
+          PYBUF
           mkdir -p native/examples
           cp .github/workflows/player-handoff-probe.rs native/examples/player_handoff_probe.rs
           cargo build --locked --manifest-path native/Cargo.toml --example player_handoff_probe
@@ -101,3 +112,4 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot
           script: bash .github/workflows/player-handoff-run.sh
+
