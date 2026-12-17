@@ -1,0 +1,54 @@
+name: General Mochy Desktop and Android regression
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/general-regression.yml', '.github/workflows/android-general-smoke.sh', '.github/workflows/desktop-general-smoke.sh']
+permissions:
+  contents: read
+jobs:
+  desktop-core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: git apply --check .github/workflows/desktop-latency.patch && git apply .github/workflows/desktop-latency.patch && git apply --check .github/workflows/same-callback-ack.patch && git apply .github/workflows/same-callback-ack.patch
+      - run: cargo test --locked --manifest-path core/Cargo.toml --all-targets
+  desktop-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libasound2-dev libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libvulkan-dev mesa-vulkan-drivers xvfb xdotool dbus-x11 fonts-dejavu-core
+      - run: git apply --check .github/workflows/desktop-latency.patch && git apply .github/workflows/desktop-latency.patch && git apply --check .github/workflows/same-callback-ack.patch && git apply .github/workflows/same-callback-ack.patch
+      - run: cargo test --locked --manifest-path native/Cargo.toml --all-targets
+      - run: cargo build --locked --manifest-path native/Cargo.toml --bin mochy-native
+      - run: xvfb-run -a dbus-run-session -- bash .github/workflows/desktop-general-smoke.sh "$PWD/native/target/debug/mochy-native"
+  android-official-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - name: Download official public Android baseline
+        run: |
+          curl --fail --location --retry 3 https://github.com/realidkroo/Mochy-Music/releases/download/mochy-10.3.1/app-universal-foss-release.apk -o /tmp/mochy.apk
+          echo '42f1e05fc935da0834488085c2f8e03b6336370362a04bf00484863231c014a7  /tmp/mochy.apk' | sha256sum -c -
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 29
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot
+          script: bash .github/workflows/android-general-smoke.sh /tmp/mochy.apk com.mochy.mochymusic
