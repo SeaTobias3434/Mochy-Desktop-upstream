@@ -1,0 +1,86 @@
+name: Desktop and Android authenticated wire interoperability
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/android-desktop-wire-regression.yml', '.github/workflows/android-desktop-wire-run.sh', '.github/workflows/android-desktop-wire-probe.kt', '.github/workflows/desktop-android-wire-probe.rs']
+permissions:
+  contents: read
+jobs:
+  signed-wire-api29:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: realidkroo/Mochy-Music
+          ref: 5f2a6b257c1fd022ddb42bd2151ee622e1539e0f
+          path: android
+          persist-credentials: false
+      - name: Build actual Rust Link HTTP and authentication probe
+        run: |
+          mkdir -p core/examples
+          cp .github/workflows/desktop-android-wire-probe.rs core/examples/desktop_android_wire_probe.rs
+          cargo build --locked --manifest-path core/Cargo.toml --example desktop_android_wire_probe
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install required platform and NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "SDK root: $SDK_ROOT"
+          ls -l "$SDK_ROOT/platforms" || true
+          SDK="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK" ]; then SDK="$(command -v sdkmanager)"; fi
+          "$SDK" --install --channel=3 'platforms;android-37.0' 'ndk;27.0.12077973'
+          test -f "$SDK_ROOT/platforms/android-37.0/android.jar"
+          cat "$SDK_ROOT/platforms/android-37.0/source.properties"
+          # Keep the original app and module SDK declarations. AGP resolves API 37 from its platform metadata.
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build actual Android wire instrumentation on pinned source
+        id: build
+        working-directory: android
+        run: |
+          mkdir -p app/src/androidTest/kotlin/com/mochyy/mochymusic/link
+          cp ../.github/workflows/android-desktop-wire-probe.kt app/src/androidTest/kotlin/com/mochyy/mochymusic/link/DesktopWireInstrumentedTest.kt
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+          fi
+          chmod +x gradlew
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew :app:assembleUniversalFossDebug :app:assembleUniversalFossDebugAndroidTest --no-configuration-cache --console=plain --warning-mode summary 2>&1 | tee /tmp/mochy-gradle.log; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -Eq '429|Too Many Requests|503 Service Unavailable' /tmp/mochy-gradle.log; then exit 1; fi
+            sleep "$((attempt * 45))"
+          done
+          find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print
+          cp "$(find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print -quit)" /tmp/mochy-patched.apk
+          testapk="$(find app/build/outputs/apk -type f -name '*androidTest*.apk' -print -quit)"
+          test -f "$testapk"
+          cp "$testapk" /tmp/mochy-test.apk
+      - name: Enable KVM
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          api-level: 29
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot
+          script: bash .github/workflows/android-desktop-wire-run.sh
