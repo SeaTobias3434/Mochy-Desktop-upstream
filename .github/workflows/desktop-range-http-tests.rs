@@ -47,6 +47,8 @@ fn read_finished(buffer: Arc<StreamBuffer>) -> Vec<u8> {
 fn misaligned_partial_response_is_rejected_before_append() {
     runtime().block_on(async {
         let b = StreamBuffer::new();
+        // Real playback owns a second Arc while the network producer is active.
+        let _player_owner = b.clone();
         b.set_total(6); b.push(b"abc");
         let mut at = 3; let mut total = Some(6);
         let (response, server) = request("206 Partial Content", Some("bytes 0-2/6"), 3, b"xyz", at).await;
@@ -61,11 +63,13 @@ fn misaligned_partial_response_is_rejected_before_append() {
 fn truncated_real_http_body_can_resume_without_losing_bytes() {
     runtime().block_on(async {
         let b = StreamBuffer::new();
+        // Real playback owns a second Arc while the network producer is active.
+        let _player_owner = b.clone();
         let mut at = 0; let mut total = None;
         let (response, server) = request("206 Partial Content", Some("bytes 0-5/6"), 6, b"abc", at).await;
         assert!(matches!(take_answer(response, &b, &mut at, &mut total).await, Taken::More));
         server.join().unwrap();
-        assert!(at <= 3);
+        assert!((1..=3).contains(&at), "expected real partial bytes before disconnect, got {at}");
         assert_eq!(at, b.len()); assert_eq!(total, Some(6));
         let remaining = &b"abcdef"[at as usize..];
         let range = format!("bytes {at}-5/6");
@@ -79,7 +83,9 @@ fn truncated_real_http_body_can_resume_without_losing_bytes() {
 #[test]
 fn full_response_after_partial_skips_already_downloaded_prefix() {
     runtime().block_on(async {
-        let b = StreamBuffer::new(); b.push(b"abc");
+        let b = StreamBuffer::new();
+        // Real playback owns a second Arc while the network producer is active.
+        let _player_owner = b.clone(); b.push(b"abc");
         let mut at = 3; let mut total = Some(6);
         let (response, server) = request("200 OK", None, 6, b"abcdef", at).await;
         assert!(matches!(take_answer(response, &b, &mut at, &mut total).await, Taken::Finished));
@@ -91,7 +97,9 @@ fn full_response_after_partial_skips_already_downloaded_prefix() {
 #[test]
 fn changed_total_is_rejected_without_splicing() {
     runtime().block_on(async {
-        let b = StreamBuffer::new(); b.push(b"abc");
+        let b = StreamBuffer::new();
+        // Real playback owns a second Arc while the network producer is active.
+        let _player_owner = b.clone(); b.push(b"abc");
         let mut at = 3; let mut total = Some(6);
         let (response, server) = request("206 Partial Content", Some("bytes 3-5/7"), 3, b"def", at).await;
         assert!(matches!(take_answer(response, &b, &mut at, &mut total).await, Taken::Stop));
