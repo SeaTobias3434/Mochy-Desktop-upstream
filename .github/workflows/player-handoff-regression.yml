@@ -1,0 +1,103 @@
+name: Actual Desktop and Android player handoff component experiment
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/player-handoff-regression.yml', '.github/workflows/player-handoff-run.sh', '.github/workflows/player-handoff-probe.rs', '.github/workflows/PlayerHandoffInstrumentedTest.kt']
+permissions:
+  contents: read
+jobs:
+  actual-player-handoff-api29:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: realidkroo/Mochy-Music
+          ref: 5f2a6b257c1fd022ddb42bd2151ee622e1539e0f
+          path: android
+          persist-credentials: false
+      - name: Install real audio and native build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libasound2-dev libasound2-plugins alsa-utils pulseaudio pulseaudio-utils libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libvulkan-dev mesa-vulkan-drivers
+      - name: Build two actual Rust player variants from pinned dependency lockfile
+        run: |
+          for patch in desktop-latency windows-local-path-test desktop-stream-cancel-tests desktop-stream-cancel-fix desktop-range-offset-fix desktop-copy-range-fix; do
+            git apply --check ".github/workflows/$patch.patch"
+            git apply ".github/workflows/$patch.patch"
+          done
+          mkdir -p native/examples
+          cp .github/workflows/player-handoff-probe.rs native/examples/player_handoff_probe.rs
+          cargo build --locked --manifest-path native/Cargo.toml --example player_handoff_probe
+          cp native/target/debug/examples/player_handoff_probe /tmp/mochy-player-baseline
+          git apply --check .github/workflows/same-callback-ack.patch
+          git apply .github/workflows/same-callback-ack.patch
+          cargo build --locked --manifest-path native/Cargo.toml --example player_handoff_probe
+          cp native/target/debug/examples/player_handoff_probe /tmp/mochy-player-candidate
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install required platform and NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "SDK root: $SDK_ROOT"
+          ls -l "$SDK_ROOT/platforms" || true
+          SDK="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK" ]; then SDK="$(command -v sdkmanager)"; fi
+          "$SDK" --install --channel=3 'platforms;android-37.0' 'ndk;27.0.12077973'
+          test -f "$SDK_ROOT/platforms/android-37.0/android.jar"
+          cat "$SDK_ROOT/platforms/android-37.0/source.properties"
+          # Keep the original app and module SDK declarations. AGP resolves API 37 from its platform metadata.
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Build actual Android player instrumentation on pinned source
+        id: build
+        working-directory: android
+        run: |
+          mkdir -p app/src/androidTest/kotlin/com/mochyy/mochymusic/link
+          for patch in android-latency android-player-ack-test android-module-sensitive-route android-karaoke-lazy-paint; do
+            git apply --check "../.github/workflows/$patch.patch"
+            git apply "../.github/workflows/$patch.patch"
+          done
+          cp ../.github/workflows/PlayerHandoffInstrumentedTest.kt app/src/androidTest/kotlin/com/mochyy/mochymusic/link/PlayerHandoffInstrumentedTest.kt
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+          fi
+          chmod +x gradlew
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if ./gradlew :app:assembleUniversalFossDebug :app:assembleUniversalFossDebugAndroidTest --no-configuration-cache --console=plain --warning-mode summary 2>&1 | tee /tmp/mochy-gradle.log; then
+              break
+            fi
+            if [ "$attempt" = 3 ] || ! grep -Eq '429|Too Many Requests|503 Service Unavailable' /tmp/mochy-gradle.log; then exit 1; fi
+            sleep "$((attempt * 45))"
+          done
+          find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print
+          cp "$(find app/build/outputs/apk/universalFoss/debug -type f -name '*.apk' -print -quit)" /tmp/mochy-patched.apk
+          testapk="$(find app/build/outputs/apk -type f -name '*androidTest*.apk' -print -quit)"
+          test -f "$testapk"
+          cp "$testapk" /tmp/mochy-test.apk
+      - name: Enable KVM
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          api-level: 29
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-boot-anim -no-snapshot
+          script: bash .github/workflows/player-handoff-run.sh
