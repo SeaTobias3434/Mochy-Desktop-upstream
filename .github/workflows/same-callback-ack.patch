@@ -1,0 +1,55 @@
+--- a/native/src/audio/output.rs
++++ b/native/src/audio/output.rs
+@@ -105,11 +105,15 @@
+         }
+         let frames = out.len() / ch;
+         let paused = shared.paused.load(Ordering::Acquire);
++        // Capture the pause generation for this callback; never acknowledge a later request.
++        let request = shared.pause_request.load(Ordering::Acquire);
+         // a paused speaker that has already faded out takes nothing from the ring, so the song waits where it was
+         if paused && level <= 0.0 {
+             out.fill(0.0);
+-            let request = shared.pause_request.load(Ordering::Acquire);
+-            shared.pause_ack.store(request, Ordering::Release);
++            if shared.paused.load(Ordering::Acquire)
++                && shared.pause_request.load(Ordering::Acquire) == request {
++                shared.pause_ack.store(request, Ordering::Release);
++            }
+             return;
+         }
+         let target_gain = f32::from_bits(shared.gain.load(Ordering::Acquire));
+@@ -117,7 +121,7 @@
+         let mut n = available.min(out.len());
+         // For a handoff, don't consume silent frames past the last fade sample.
+         // Ordinary pause retains its existing ramp and ring behaviour.
+-        if paused && shared.pause_request.load(Ordering::Acquire) != shared.pause_ack.load(Ordering::Acquire) {
++        if paused && request != shared.pause_ack.load(Ordering::Acquire) {
+             n = n.min((level * FADE_FRAMES).ceil() as usize * ch);
+         }
+         let step_level = if paused { -1.0 / FADE_FRAMES } else { 1.0 / FADE_FRAMES };
+@@ -151,6 +155,13 @@
+         if n < out.len() && shared.decoded_all.load(Ordering::Acquire) && ring.is_empty() {
+             shared.ended.store(true, Ordering::Release);
+         }
++        // The fade and playback accounting are complete at this point. This
++        // confirms submission of the final source frames, not hardware silence.
++        if paused && level <= 0.0 && request != shared.pause_ack.load(Ordering::Acquire)
++            && shared.paused.load(Ordering::Acquire)
++            && shared.pause_request.load(Ordering::Acquire) == request {
++            shared.pause_ack.store(request, Ordering::Release);
++        }
+     };
+     // a device unplugged or switched off ends the stream, and the player rebuilds it on the next frame
+     let lost = shared.clone();
+--- a/native/src/audio/mod.rs
++++ b/native/src/audio/mod.rs
+@@ -296,7 +296,8 @@
+         let until = deadline.min(Instant::now() + Duration::from_millis(150));
+         while Instant::now() < until {
+             if self.shared.pause_ack.load(Ordering::Acquire) == request {
+-                if self.shared.switched.load(Ordering::Acquire) || self.shared.ended.load(Ordering::Acquire)
++                if !self.paused() || self.shared.pause_request.load(Ordering::Acquire) != request
++                    || self.shared.switched.load(Ordering::Acquire) || self.shared.ended.load(Ordering::Acquire)
+                     || self.shared.flush.load(Ordering::Acquire) {
+                     return None;
+                 }

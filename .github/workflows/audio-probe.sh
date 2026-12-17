@@ -129,10 +129,23 @@ fn main() {
         println!("AUDIO_PROBE trial={i} ack_ms={delay:.3} playhead_ms={pos} advance_ms={:.3}",(after-before)*1000.0);
         ack_ms.push(delay); position_advance.push((after-before)*1000.0);
     }
+    // Ordinary pause/resume and seek checks, distinct from the handoff ACK.
+    p.set_paused(false);
+    let before=p.position();
+    wait_until("ordinary resume never advanced", 2000, || p.position()>before+0.05);
+    p.set_paused(true);
+    thread::sleep(Duration::from_millis(100));
+    let paused_at=p.position();
+    thread::sleep(Duration::from_millis(100));
+    assert!((p.position()-paused_at).abs()<0.001,"ordinary pause drifted");
+    p.seek(4.0);
+    p.set_paused(false);
+    wait_until("seek did not resume at target", 4000, || p.position()>4.05 && p.position()<5.0);
+    println!("REGRESSION_PASS ordinary pause/resume and seek");
     p.stop();
     let _=capture.kill(); let _=capture.wait(); let _=reader.join();
     ack_ms.sort_by(f64::total_cmp);position_advance.sort_by(f64::total_cmp);
-    println!("AUDIO_PROBE_RESULT n=20 ack_median_ms={:.3} ack_p95_ms={:.3} ack_max_ms={:.3} playhead_advance_p95_ms={:.3}; actual Desktop decoder and virtual PCM, not Android transfer", (ack_ms[9]+ack_ms[10])/2.0, ack_ms[18], ack_ms[19], position_advance[18]);
+    println!("AUDIO_PROBE_RESULT variant={} n=20 ack_median_ms={:.3} ack_p95_ms={:.3} ack_max_ms={:.3} playhead_advance_p95_ms={:.3}; actual Desktop decoder and virtual PCM, not Android transfer", std::env::var("RUN_LABEL").unwrap_or_default(), (ack_ms[9]+ack_ms[10])/2.0, ack_ms[18], ack_ms[19], position_advance[18]);
 }
 RUST
 python3 - <<'PY'
@@ -160,19 +173,40 @@ pactl list short sinks
 # Preflight the API the Rust audio backend uses.
 aplay -L
 aplay -D default -d 1 /tmp/mochy-probe.wav
-if cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav; then
-    echo "Default virtual output succeeded"
-else
-    echo "Default output failed; retry explicit ALSA Pulse device with fixed callback buffer (test-only configuration)"
-    python3 - <<'PYBUF'
+# Compare unchanged ACK and candidate on the same explicit virtual device.
+# Fixed callback size applies only inside this CI experiment.
+cp native/src/audio/output.rs /tmp/mochy-output-baseline.rs
+cp native/src/audio/mod.rs /tmp/mochy-mod-baseline.rs
+required_failed=0
+for variant in baseline candidate; do
+    for frames in 480 240 120; do
+        cp /tmp/mochy-output-baseline.rs native/src/audio/output.rs
+        cp /tmp/mochy-mod-baseline.rs native/src/audio/mod.rs
+        if [ "$variant" = candidate ]; then
+            git apply --check .github/workflows/same-callback-ack.patch
+            git apply .github/workflows/same-callback-ack.patch
+        fi
+        PROBE_FRAMES="$frames" python3 - <<'PYBUF'
 from pathlib import Path
+import os
 p=Path("native/src/audio/output.rs")
 s=p.read_text()
 old = ".build_output_stream::<f32, _, _>(supported.config(), callback, errors, None)"
-new = ".build_output_stream::<f32, _, _>({ let mut c = supported.config(); c.buffer_size = cpal::BufferSize::Fixed(480); c }, callback, errors, None)"
+new = ".build_output_stream::<f32, _, _>({ let mut c = supported.config(); c.buffer_size = cpal::BufferSize::Fixed(" + os.environ["PROBE_FRAMES"] + "); c }, callback, errors, None)"
 assert old in s
 s=s.replace(old,new,1)
 p.write_text(s)
 PYBUF
-    PROBE_DEVICE=alsa:pulse cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav
-fi
+        label="${variant}_${frames}"
+        echo "MATRIX_BEGIN $label"
+        if RUN_LABEL="$label" PROBE_DEVICE=alsa:pulse timeout 65s cargo run --manifest-path audio-lab/Cargo.toml -- /tmp/mochy-probe.wav 2>&1 | tee "/tmp/$label.log"; then
+            echo "MATRIX_PASS $label"
+        else
+            echo "MATRIX_FAIL $label"
+            if [ "$frames" = 480 ]; then required_failed=1; fi
+        fi
+        pkill -x parec || true
+    done
+done
+grep -h 'AUDIO_PROBE_RESULT\|REGRESSION_PASS' /tmp/{baseline,candidate}_{480,240,120}.log || true
+exit "$required_failed"
