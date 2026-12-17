@@ -1,0 +1,63 @@
+--- a/native/src/audio/stream.rs
++++ b/native/src/audio/stream.rs
+@@ -281,6 +281,60 @@
+         assert!(buffer.dropped() && buffer.failed());
+     }
+ 
++    /// A download callback can already be in flight when the user changes track.
++    #[test]
++    fn late_push_after_abandon_cannot_restore_bytes() {
++        let buffer = StreamBuffer::new();
++        buffer.set_total(32);
++        buffer.push(b"old");
++        buffer.abandon();
++
++        // Ordered cancellation then a producer's late response.
++        buffer.push(b"stale network response");
++        buffer.finish(true);
++        assert_eq!(buffer.len(), 0, "cancelled buffer gained bytes");
++        assert!(buffer.dropped() && buffer.failed());
++        let mut reader = Reader::new(buffer);
++        let mut byte = [0u8; 1];
++        assert!(reader.read(&mut byte).is_err(), "abandoned bytes became readable");
++    }
++
++    #[test]
++    fn late_total_after_abandon_cannot_reserve_memory() {
++        let buffer = StreamBuffer::new();
++        buffer.set_total(32);
++        buffer.push(b"old");
++        buffer.abandon();
++        buffer.set_total(MAX_RESERVE_BYTES as u64);
++        let Backing::Memory { bytes, .. } = &buffer.backing else { panic!("expected memory backing") };
++        let bytes = bytes.lock().unwrap();
++        assert_eq!(bytes.data.capacity(), 0, "abandoned buffer allocated again");
++        assert_eq!(bytes.total, Some(32), "late metadata changed abandoned buffer");
++    }
++
++    #[test]
++    fn partial_download_failure_is_not_clean_eof_and_new_buffer_is_independent() {
++        let source = StreamBuffer::new();
++        source.set_total(6);
++        source.push(b"abc");
++        source.finish(false);
++        let mut reader = Reader::new(source);
++        let mut chunk = [0u8; 3];
++        reader.read_exact(&mut chunk).unwrap();
++        assert_eq!(&chunk, b"abc");
++        assert!(reader.read(&mut chunk).is_err());
++
++        // A successful subsequent download must remain playable.
++        let next = StreamBuffer::new();
++        next.set_total(6);
++        next.push(b"abc");
++        next.push(b"def");
++        next.finish(true);
++        let mut actual = Vec::new();
++        Reader::new(next).read_to_end(&mut actual).unwrap();
++        assert_eq!(actual, b"abcdef");
++    }
++
+     #[test]
+     fn reads_local_file_straight_from_disk() {
+         let path = std::env::temp_dir().join(format!("mochy-stream-test-{}.bin", std::process::id()));

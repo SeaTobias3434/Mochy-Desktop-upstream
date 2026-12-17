@@ -1,0 +1,59 @@
+name: Desktop streamed buffer cancellation regression
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/desktop-stream-cancel.yml', '.github/workflows/desktop-stream-cancel-tests.patch', '.github/workflows/desktop-stream-cancel-fix.patch']
+permissions:
+  contents: read
+jobs:
+  stream-buffer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use exactly the real stream module (no fake buffer)
+        run: |
+          git config core.autocrlf false
+          git checkout-index -a -f
+          git apply --check .github/workflows/desktop-stream-cancel-tests.patch
+          git apply .github/workflows/desktop-stream-cancel-tests.patch
+          mkdir -p stream-lab/src
+          cat > stream-lab/Cargo.toml <<'TOML'
+          [package]
+          name = "mochy-stream-regression"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          symphonia = { version = "=0.6.1", default-features = false }
+          TOML
+          cat > stream-lab/src/lib.rs <<'RUST'
+          #[path = "../../native/src/audio/stream.rs"]
+          pub mod stream;
+          RUST
+      - name: Demonstrate both cancellation failures before changing the code
+        run: |
+          set +e
+          cargo test --manifest-path stream-lab/Cargo.toml 'stream::tests::late_' 2>&1 | tee baseline-stream.log
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -eq 0 ]; then echo "Unexpected: baseline did not reproduce cancellation defects"; exit 1; fi
+          grep -F 'test stream::tests::late_push_after_abandon_cannot_restore_bytes ... FAILED' baseline-stream.log
+          grep -F 'test stream::tests::late_total_after_abandon_cannot_reserve_memory ... FAILED' baseline-stream.log
+          echo "BASELINE_STREAM_REPRODUCED both late producer callbacks"
+      - name: Apply guard and run all old and new stream tests
+        run: |
+          git apply --check .github/workflows/desktop-stream-cancel-fix.patch
+          git apply .github/workflows/desktop-stream-cancel-fix.patch
+          cargo test --manifest-path stream-lab/Cargo.toml --locked
+          echo "STREAM_CANDIDATE_PASS cancellation, memory, failed and successful reads"

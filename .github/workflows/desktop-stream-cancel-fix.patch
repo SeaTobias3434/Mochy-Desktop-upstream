@@ -1,0 +1,20 @@
+--- a/native/src/audio/stream.rs
++++ b/native/src/audio/stream.rs
+@@ -49,6 +49,8 @@
+     pub fn set_total(&self, total: u64) {
+         if let Backing::Memory { bytes, arrived } = &self.backing {
+             if let Ok(mut b) = bytes.lock() {
++                // Cancellation and producer callbacks share this lock.
++                if b.dropped { return; }
+                 b.total = Some(total);
+                 b.data.reserve(total.min(MAX_RESERVE_BYTES as u64) as usize);
+             }
+@@ -59,6 +61,8 @@
+     pub fn push(&self, chunk: &[u8]) {
+         if let Backing::Memory { bytes, arrived } = &self.backing {
+             if let Ok(mut b) = bytes.lock() {
++                // A late response must not revive a released buffer.
++                if b.dropped { return; }
+                 b.data.extend_from_slice(chunk);
+             }
+             arrived.notify_all();

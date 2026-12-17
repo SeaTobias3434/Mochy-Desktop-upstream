@@ -1,0 +1,72 @@
+name: Android pristine JVM baseline
+on:
+  push:
+    branches: ['test/link-audio-probe']
+    paths: ['.github/workflows/android-unit-baseline.yml']
+permissions:
+  contents: read
+jobs:
+  pristine-unit-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: realidkroo/Mochy-Music
+          ref: 5f2a6b257c1fd022ddb42bd2151ee622e1539e0f
+          path: android
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
+      - name: Install required platform and NDK
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "SDK root: $SDK_ROOT"
+          ls -l "$SDK_ROOT/platforms" || true
+          SDK="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDK" ]; then SDK="$(command -v sdkmanager)"; fi
+          "$SDK" --install --channel=3 'platforms;android-37.0' 'ndk;27.0.12077973'
+          test -f "$SDK_ROOT/platforms/android-37.0/android.jar"
+          cat "$SDK_ROOT/platforms/android-37.0/source.properties"
+          # Keep the original app and module SDK declarations. AGP resolves API 37 from its platform metadata.
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Pristine upstream unit tests (same pin, no patches)
+        working-directory: android
+        run: |
+          test -z "$(git status --porcelain)"
+          git log -1 --format='%H'
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkey -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname 'CN=Android Debug,O=Android,C=US'
+          fi
+          chmod +x gradlew
+          ./gradlew :app:testUniversalFossDebugUnitTest --no-configuration-cache --console=plain
+      - name: Summarize actual test XML even if the test task fails
+        if: ${{ !cancelled() }}
+        working-directory: android
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          reports = sorted(pathlib.Path("app/build/test-results/testUniversalFossDebugUnitTest").glob("TEST-*.xml"))
+          if not reports:
+              raise SystemExit("BASELINE_NO_TEST_XML: build/test infrastructure did not produce results")
+          totals = {k: 0 for k in ("tests", "failures", "errors", "skipped")}
+          for report in reports:
+              suite = ET.parse(report).getroot()
+              for k in totals:
+                  totals[k] += int(suite.get(k, "0"))
+              for case in suite.findall("testcase"):
+                  for tag in ("failure", "error"):
+                      for failure in case.findall(tag):
+                          print("PRISTINE_FAILURE", case.get("classname"), case.get("name"), failure.get("type"), repr((failure.get("message") or "")[:1000]))
+          print("PRISTINE_TOTALS", totals)
+          PY
