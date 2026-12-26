@@ -1,0 +1,86 @@
+name: Bento Windows verification
+
+on:
+  push:
+    branches: ['feat/desktop-playback-i18n-windows-r8']
+    paths:
+      - 'native/**'
+      - 'core/**'
+      - 'scripts/test-bento-windows.ps1'
+      - '.github/workflows/bento-windows.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bento-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    name: Build and test Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: bento-windows-x64
+      - name: OS and Rust version
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, Version, OSArchitecture
+          rustc --version
+          cargo --version
+      - name: Native tests
+        run: cargo test --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
+      - name: Build native x64 executable
+        run: cargo build --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --bin mochy-native
+      - name: Upload x64 app for Windows 11 smoke test
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochy-bento-x64
+          path: native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  windows-11:
+    name: Render x64 app on Windows 11 (ARM emulation)
+    needs: windows-x64
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify actual Windows 11 OS
+        shell: pwsh
+        run: |
+          $os = Get-CimInstance Win32_OperatingSystem
+          $os | Select-Object Caption, Version, OSArchitecture, BuildNumber
+          if ($os.Caption -notmatch 'Windows 11') { throw 'Runner is not Windows 11' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: mochy-bento-x64
+          path: app
+      - name: Render and validate Bento on Windows 11
+        shell: pwsh
+        run: ./scripts/test-bento-windows.ps1 -Executable app/mochy-native.exe -Output bento-snapshots
+      - name: Upload Windows 11 snapshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bento-windows-11-snapshots
+          path: bento-snapshots/*.png
+          if-no-files-found: warn
+          retention-days: 7
