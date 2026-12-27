@@ -284,7 +284,7 @@ impl Hero {
     }
 
     // advances animations, handles dot clicks, cta clicks, trackpad swipes, and auto-turn
-    pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, playing: bool, scroll_p: f32, now: f32) -> HeroAction {
+    pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, playing: bool, scroll_p: f32, now: f32, auto_turn: bool) -> HeroAction {
         let mut action = HeroAction::None;
         if let Some(won) = self.gacha.tick(now) {
             action = HeroAction::Play(won);
@@ -347,7 +347,7 @@ impl Hero {
 
         // auto-advance when idle, unhovered, and near the top of the page
         let gacha_busy = self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha && !matches!(self.gacha.phase, GachaPhase::Idle));
-        if self.cards.len() > 1 && self.slide.is_none() && !over_hero && scroll_p <= 0.08 && !gacha_busy {
+        if auto_turn && self.cards.len() > 1 && self.slide.is_none() && !over_hero && scroll_p <= 0.08 && !gacha_busy {
             let delay = if self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha) { GACHA_AUTO_TURN_SECS } else { AUTO_TURN_SECS };
             if now - self.last_turn >= delay {
                 self.step(1, now);

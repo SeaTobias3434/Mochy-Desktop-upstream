@@ -361,6 +361,7 @@ impl Xf {
 
 pub struct Scene {
     pub background: Color,
+    pub(crate) light_graphics: bool,
     pub(crate) scale: f32,
     pub(crate) quads: Vec<Quad>,
     pub(crate) cmds: Vec<Cmd>,
@@ -385,6 +386,7 @@ impl Scene {
     pub fn new() -> Self {
         Self {
             background: Color::BLACK,
+            light_graphics: false,
             scale: 1.0,
             quads: Vec::new(),
             cmds: Vec::new(),
@@ -402,6 +404,7 @@ impl Scene {
 
     // starts a new frame, keeping the allocations from the last one
     pub fn begin(&mut self, width: f32, height: f32, scale: f32) {
+        self.light_graphics = false;
         self.width = width;
         self.height = height;
         self.scale = scale;

@@ -242,6 +242,7 @@ struct Running {
     window: Option<Arc<Window>>,
     // none while android has the app in the background and has taken the window away
     surface: Option<wgpu::Surface<'static>>,
+    gdi_active: bool,
     config: wgpu::SurfaceConfiguration,
     gpu: gfx::Gpu,
     // no graphics card was usable, so every frame is drawn by the cpu (llvmpipe and friends)
@@ -751,7 +752,8 @@ impl Running {
         let alpha_mode = pick_alpha_mode(&caps);
         let size = surface_size(&window);
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT |
+                (caps.usages & wgpu::TextureUsages::COPY_DST),
             format,
             color_space,
             width: size.width.max(1),
@@ -786,6 +788,7 @@ impl Running {
         Ok(Self {
             window: Some(window),
             surface: Some(surface),
+            gdi_active: false,
             config,
             software: gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             gpu,
@@ -831,7 +834,7 @@ impl Running {
         let in_tray = self.tray.hidden;
         #[cfg(not(any(target_os = "linux", windows)))]
         let in_tray = false;
-        self.window.is_none() || self.surface.is_none() || self.os_occluded || self.surface_occluded || self.minimized || self.frame_stalled || in_tray
+        self.window.is_none() || (self.surface.is_none() && !self.gdi_active) || self.os_occluded || self.surface_occluded || self.minimized || self.frame_stalled || in_tray
     }
 
     // a tray show waiting for the event loop, which is the only thing that can build a window
@@ -885,12 +888,13 @@ impl Running {
     // the surface goes before android destroys the window under it; the music carries on in the background
     fn detach_surface(&mut self) {
         self.surface = None;
+        self.gdi_active = false;
         self.sync_background_state();
     }
 
     fn attach_surface(&mut self) -> Result<(), String> {
         let Some(window) = self.window.clone() else { return Ok(()) };
-        if self.surface.is_some() {
+        if self.surface.is_some() || self.gdi_active {
             return Ok(());
         }
         let surface = self.gpu.instance.create_surface(window.clone()).map_err(|e| format!("Couldn't draw into the window ({e})."))?;
@@ -1077,30 +1081,12 @@ impl Running {
             self.sync_background_state();
             return;
         }
-        // acquire the swapchain image before pumping textures so occluded or lost frames never leak staging writes
-        let (frame, suboptimal) = match self.surface.as_ref().map(|s| s.get_current_texture()) {
-            Some(wgpu::CurrentSurfaceTexture::Success(t)) => (t, false),
-            Some(wgpu::CurrentSurfaceTexture::Suboptimal(t)) => (t, true),
-            Some(wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
-                if let Some(surface) = &self.surface {
-                    configure_surface(&surface, &self.gpu.device, &self.config);
-                }
-                self.dirty = true;
-                return;
-            }
-            Some(wgpu::CurrentSurfaceTexture::Occluded) => {
-                self.surface_occluded = true;
-                self.sync_background_state();
-                return;
-            }
-            Some(wgpu::CurrentSurfaceTexture::Timeout) => {
-                if !self.focused {
-                    self.surface_occluded = true;
-                    self.sync_background_state();
-                }
-                return;
-            }
-            _ => return,
+        // GDI does not need a swapchain. Keep the old early-acquire behavior
+        // for hardware or full-quality frames.
+        let gdi_candidate = cfg!(windows) && self.software && self.shell.light_graphics();
+        let mut acquired = if gdi_candidate || self.gdi_active { None } else {
+            let Some(frame) = self.acquire_frame() else {return};
+            Some(frame)
         };
 
         let now = Instant::now();
@@ -1125,17 +1111,41 @@ impl Running {
         }
         self.sync_ime(&window);
 
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let target = Some((&view, self.config.format, self.config.color_space));
-        self.renderer.render(&self.gpu, &mut self.scene, &mut self.text, size.width, size.height, target);
-        drop(view);
-        window.pre_present_notify();
-        self.gpu.queue.present(frame);
-        if suboptimal {
-            self.config.width = size.width.max(1);
-            self.config.height = size.height.max(1);
-            if let Some(surface) = &self.surface {
+        self.renderer.software_light = self.shell.light_graphics();
+        #[cfg(windows)]
+        let gdi_drawn = if gdi_candidate && self.renderer.can_gdi(&self.scene) {
+            // Destroy the DXGI swapchain before GDI paints this HWND. A flip-mode
+            // swapchain must not compete with GDI for the redirected window.
+            self.surface = None;
+            self.gdi_active = true;
+            window.pre_present_notify();
+            window_hwnd(&window).is_some_and(|hwnd| self.renderer.render_gdi(
+                &self.gpu, &mut self.scene, &mut self.text, size.width, size.height,
+                |pixels| gfx::gdi::window(hwnd, size.width, size.height, pixels)))
+        } else {false};
+        #[cfg(not(windows))]
+        let gdi_drawn = false;
+        if !gdi_drawn {
+            if self.surface.is_none() {
+                let Ok(surface) = self.gpu.instance.create_surface(window.clone()) else {
+                    self.dirty = true; return;
+                };
+                self.config.width = size.width.max(1);
+                self.config.height = size.height.max(1);
                 configure_surface(&surface, &self.gpu.device, &self.config);
+                self.surface = Some(surface);
+                self.gdi_active = false;
+            }
+            let Some((frame, suboptimal)) = acquired.take().or_else(|| self.acquire_frame()) else {return};
+            self.renderer.render_to(&self.gpu, &mut self.scene, &mut self.text, size.width, size.height, &frame.texture, self.config.color_space);
+            window.pre_present_notify();
+            self.gpu.queue.present(frame);
+            if suboptimal {
+                self.config.width = size.width.max(1);
+                self.config.height = size.height.max(1);
+                if let Some(surface) = &self.surface {
+                    configure_surface(&surface, &self.gpu.device, &self.config);
+                }
             }
         }
         self.shell.end_frame(&mut self.renderer);
@@ -1171,9 +1181,37 @@ impl Running {
         }
     }
 
+    fn acquire_frame(&mut self) -> Option<(wgpu::SurfaceTexture, bool)> {
+        match self.surface.as_ref().map(|s| s.get_current_texture()) {
+            Some(wgpu::CurrentSurfaceTexture::Success(t)) => Some((t, false)),
+            Some(wgpu::CurrentSurfaceTexture::Suboptimal(t)) => Some((t, true)),
+            Some(wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost) => {
+                if let Some(surface) = &self.surface {
+                    configure_surface(&surface, &self.gpu.device, &self.config);
+                }
+                self.dirty = true;
+                None
+            }
+            Some(wgpu::CurrentSurfaceTexture::Occluded) => {
+                self.surface_occluded = true;
+                self.sync_background_state();
+                None
+            }
+            Some(wgpu::CurrentSurfaceTexture::Timeout) => {
+                if !self.focused {
+                    self.surface_occluded = true;
+                    self.sync_background_state();
+                }
+                None
+            }
+            _ => None,
+        }
+
+    }
+
     // how often live motion may draw when it shouldn't run at the screen's full rate, none when it can
     fn frame_cap(&self) -> Option<Duration> {
-        (self.software || self.shell.is_restricted()).then_some(CAPPED_FRAME)
+        (self.software || self.shell.is_restricted() || self.shell.light_graphics()).then_some(CAPPED_FRAME)
     }
 
     // carries out what the shell asked of the window, from a button, a shortcut, the tray or mpris
@@ -1736,10 +1774,15 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: surface_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let stand_in = stand_in.create_view(&wgpu::TextureViewDescriptor::default());
+
+
+    #[cfg(windows)]
+    let gdi_target = if gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        gfx::gdi::MemoryTarget::new(pw, ph)
+    } else {None};
 
     let pick = args.iter().any(|a| a == "--pick");
     let pick_download = pick && shell.tab == shell::Tab::Downloads;
@@ -1749,7 +1792,14 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         ui.begin(t, 1.0 / 60.0);
         shell.frame(ui, &mut scene, &mut text, t);
         ui.end();
-        renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format, wgpu::SurfaceColorSpace::Srgb)));
+        renderer.software_light = shell.light_graphics();
+        let gdi_drawn = {
+            #[cfg(windows)]
+            { gdi_target.as_ref().is_some_and(|target| renderer.render_gdi(&gpu, &mut scene, &mut text, pw, ph, |p| target.present(p))) }
+            #[cfg(not(windows))]
+            { false }
+        };
+        if !gdi_drawn { renderer.render_to(&gpu, &mut scene, &mut text, pw, ph, &stand_in, wgpu::SurfaceColorSpace::Srgb); }
         shell.end_frame(&mut renderer);
     };
 
@@ -1876,12 +1926,24 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
     draw(&mut ui, &mut shell, time - 1.0);
     draw(&mut ui, &mut shell, time);
 
+    if let Some(expected) = value("--bench-expected-liked").and_then(|v| v.parse::<usize>().ok()) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shell.snapshot_liked_count() != expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            draw(&mut ui, &mut shell, time);
+        }
+        let actual = shell.snapshot_liked_count();
+        if actual != expected { return Err(format!("Expected {expected} liked tracks, found {actual}")); }
+        println!("benchmark liked tracks: {actual}");
+    }
+
     if let Some(n) = value("--bench").and_then(|v| v.parse::<u32>().ok()) {
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         text.shape_misses = 0;
         text.layout_hits = 0;
         let (start, mut cpu, mut ui_s, mut ren_s) = (Instant::now(), 0.0, 0.0, 0.0);
         let (mut plan_us, mut encode_us, mut submit_us) = (0u64, 0u64, 0u64);
+        let mut frame_times = Vec::with_capacity(n as usize);
         for i in 0..n {
             let mut step = || {
                 let frame = Instant::now();
@@ -1889,10 +1951,26 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
                 shell.pump(&gpu, &mut renderer);
                 scene.begin(w, h, scale);
                 ui.begin(t, 1.0 / 60.0);
+                if flag("--bench-motion") {
+                    let step = (i % 60) as f32;
+                    let offset = (30.0 - (step - 30.0).abs()) * 22.0;
+                    let scroll_id = if flag("--settings") {
+                        ui::id_at("sp-pane", shell.settings_ui.category as usize)
+                    } else { ui::id("library") };
+                    ui.scroll_to(scroll_id, offset);
+                    ui.input.pointer = Some((w * 0.65, 160.0 + step * 7.0));
+                }
                 shell.frame(&mut ui, &mut scene, &mut text, t);
                 ui.end();
                 let mid = Instant::now();
-                renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format, wgpu::SurfaceColorSpace::Srgb)));
+                renderer.software_light = shell.light_graphics();
+                let gdi_drawn = {
+            #[cfg(windows)]
+            { gdi_target.as_ref().is_some_and(|target| renderer.render_gdi(&gpu, &mut scene, &mut text, pw, ph, |p| target.present(p))) }
+            #[cfg(not(windows))]
+            { false }
+        };
+        if !gdi_drawn { renderer.render_to(&gpu, &mut scene, &mut text, pw, ph, &stand_in, wgpu::SurfaceColorSpace::Srgb); }
                 shell.end_frame(&mut renderer);
                 let done = Instant::now();
                 ui_s += (mid - frame).as_secs_f64();
@@ -1901,7 +1979,10 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
                 plan_us += renderer.last_stats.plan_us;
                 encode_us += renderer.last_stats.encode_us;
                 submit_us += renderer.last_stats.submit_us;
-                let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                // GDI has already flushed the actual bitmap operation. No
+                // unrelated asynchronous GPU asset upload gates its frame.
+                let _ = gpu.device.poll(if renderer.last_gdi { wgpu::PollType::Poll } else { wgpu::PollType::wait_indefinitely() });
+                frame_times.push(frame.elapsed().as_secs_f64() * 1000.0);
             };
             #[cfg(target_os = "macos")]
             objc2::rc::autoreleasepool(|_| step());
@@ -1912,6 +1993,15 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         let (total, cpu) = (per(start.elapsed().as_secs_f64()), per(cpu));
         println!("{n} frames at {pw}x{ph}: {total:.2} ms each, {cpu:.2} ms of it building and submitting, the rest waiting on the gpu");
         if profile {
+            if !frame_times.is_empty() {
+                frame_times.sort_by(f64::total_cmp);
+                let percentile = |p: f64| frame_times[((frame_times.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+                println!("frame times: p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms; over 33.3ms={}/{}",
+                    percentile(0.50), percentile(0.95), percentile(0.99), frame_times[frame_times.len() - 1],
+                    frame_times.iter().filter(|&&ms| ms > 33.3).count(), n);
+            }
+            println!("graphics profile: {}", if shell.light_graphics() { "light" } else { "full" });
+            println!("render path: {}", if renderer.last_gdi { "cpu-gdi" } else if renderer.last_software { "cpu-scanlines" } else { "gpu" });
             let s = renderer.last_stats;
             let nf = n.max(1) as f64;
             println!(

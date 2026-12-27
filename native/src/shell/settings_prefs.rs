@@ -141,6 +141,7 @@ pub(crate) const SEARCH_INDEX: &[SearchEntry] = &[
     SearchEntry { title: "Auto-advance Home hero", keywords: "hero carousel", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Animated ambient backdrop", keywords: "background colors", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Blur", keywords: "glass frosted", cat: Category::Appearance, sub: None },
+    SearchEntry { title: "Graphics profile", keywords: "performance low resources gpu light lag fps", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Blur quality", keywords: "blur ultra low high gpu smooth blocky", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Animations", keywords: "motion springs", cat: Category::Appearance, sub: None },
     SearchEntry { title: "Storage & backups", keywords: "cache export import json", cat: Category::Storage, sub: None },
@@ -267,17 +268,101 @@ pub(crate) fn build_eq_settings(settings: &AppSettings) -> EqSettings {
     eq
 }
 
+// The hardware default is process-local; the user's saved profile remains portable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphicsProfile { Auto, Light, Full }
+
+impl GraphicsProfile {
+    fn parse(value: &str) -> Self {
+        match value {
+            "light" => Self::Light,
+            "full" => Self::Full,
+            _ => Self::Auto,
+        }
+    }
+
+    fn is_light(self, weak_gpu: bool) -> bool {
+        match self {
+            Self::Auto => weak_gpu,
+            Self::Light => true,
+            Self::Full => false,
+        }
+    }
+}
+
+static GRAPHICS: std::sync::OnceLock<(bool, Option<GraphicsProfile>)> = std::sync::OnceLock::new();
+
+// Windows reports installed usable RAM without a new dependency or subprocess.
+#[cfg(windows)]
+fn low_system_memory() -> bool {
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+    let mut status: MemoryStatus = unsafe { std::mem::zeroed() };
+    status.length = std::mem::size_of::<MemoryStatus>() as u32;
+    // SAFETY: status has the documented MEMORYSTATUSEX layout and its size is set above.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) } != 0;
+    ok && status.total_phys > 0 && status.total_phys <= 8 * 1024 * 1024 * 1024
+}
+
+#[cfg(not(windows))]
+fn low_system_memory() -> bool { false }
+
+pub(crate) fn init_graphics_profile(device: wgpu::DeviceType) {
+    let weak_gpu = matches!(device,
+        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu | wgpu::DeviceType::VirtualGpu);
+    let low_cpu = std::thread::available_parallelism().is_ok_and(|n| n.get() <= 4);
+    let weak = !crate::system::MOBILE && (weak_gpu || low_cpu || low_system_memory());
+    let override_mode = std::env::var("MOCHY_GRAPHICS_PROFILE").ok().and_then(|v| match v.as_str() {
+        "light" => Some(GraphicsProfile::Light),
+        "full" => Some(GraphicsProfile::Full),
+        _ => None,
+    });
+    let _ = GRAPHICS.set((weak, override_mode));
+}
+
+pub(crate) fn graphics_profile(s: &AppSettings) -> GraphicsProfile {
+    GraphicsProfile::parse(pref_str(s, &["appearance", "graphicsProfile"], "auto"))
+}
+
+pub(crate) fn light_graphics(s: &AppSettings) -> bool {
+    let (weak, forced) = GRAPHICS.get().copied().unwrap_or((false, None));
+    forced.unwrap_or_else(|| graphics_profile(s)).is_light(weak)
+}
+
+pub(crate) fn ambient_enabled(s: &AppSettings) -> bool {
+    !light_graphics(s) && s.animated_backgrounds
+}
+
+pub(crate) fn hero_auto_turn_enabled(s: &AppSettings) -> bool {
+    !light_graphics(s) && s.hero_auto_turn
+}
+
 // convenience getters for settings read every frame by Shell / Lyrics / Home
 pub(crate) fn blur_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["appearance", "blur"], true)
+    !light_graphics(s) && pref_bool(s, &["appearance", "blur"], true)
 }
 
 pub(crate) fn element_blur_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["appearance", "elementBlur"], true)
+    !light_graphics(s) && pref_bool(s, &["appearance", "elementBlur"], true)
 }
 
 // ultra low stays the default since it's what the intel macs can afford every frame
 pub(crate) fn blur_quality(s: &AppSettings) -> BlurQuality {
+    if light_graphics(s) { return BlurQuality::UltraLow; }
     match pref_str(s, &["appearance", "blurQuality"], "ultraLow") {
         "high" => BlurQuality::High,
         "low" => BlurQuality::Low,
@@ -286,11 +371,11 @@ pub(crate) fn blur_quality(s: &AppSettings) -> BlurQuality {
 }
 
 pub(crate) fn animations_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["appearance", "animations"], true)
+    !light_graphics(s) && pref_bool(s, &["appearance", "animations"], true)
 }
 
 pub(crate) fn high_bloom_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["nowPlaying", "lyricsHighBloom"], s.lyrics_glow)
+    !light_graphics(s) && pref_bool(s, &["nowPlaying", "lyricsHighBloom"], s.lyrics_glow)
 }
 
 // japanese and chinese readings in hangul, on by default when the app speaks korean, the way the phone does it
@@ -314,17 +399,17 @@ pub(crate) fn square_player(s: &AppSettings) -> bool {
 
 // covers move unless they're switched off or data saver is on, the way the phone keeps them still to save data
 pub(crate) fn animated_covers_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["nowPlaying", "animatedCovers"], true) && !pref_bool(s, &["behavior", "dataSaver"], false)
+    !light_graphics(s) && pref_bool(s, &["nowPlaying", "animatedCovers"], true) && !pref_bool(s, &["behavior", "dataSaver"], false)
 }
 
 // sharpest animated cover quality is on by default unless turned off or data saver is active
 pub(crate) fn canvas_high_quality(s: &AppSettings) -> bool {
-    pref_bool(s, &["nowPlaying", "canvasBestQuality"], true) && !pref_bool(s, &["behavior", "dataSaver"], false)
+    !light_graphics(s) && pref_bool(s, &["nowPlaying", "canvasBestQuality"], true) && !pref_bool(s, &["behavior", "dataSaver"], false)
 }
 
 // youtube music video playback in the player cover, toggled from the player sheet or settings
 pub(crate) fn yt_video_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["nowPlaying", "ytVideoBackground"], false) && !pref_bool(s, &["behavior", "dataSaver"], false)
+    !light_graphics(s) && pref_bool(s, &["nowPlaying", "ytVideoBackground"], false) && !pref_bool(s, &["behavior", "dataSaver"], false)
 }
 
 pub(crate) fn onboarding_completed(s: &AppSettings) -> bool {
@@ -427,7 +512,7 @@ pub(crate) fn crossfade_secs(s: &AppSettings) -> f32 {
 
 // the canvas also moves behind the player as its background, not only in the cover's square
 pub(crate) fn canvas_background_enabled(s: &AppSettings) -> bool {
-    pref_bool(s, &["nowPlaying", "canvasBackground"], true)
+    !light_graphics(s) && pref_bool(s, &["nowPlaying", "canvasBackground"], true)
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -515,6 +600,38 @@ mod tests {
         assert_eq!(num.len(), 11);
         assert!(num.chars().all(|c| c.is_ascii_digit()));
         assert!(!ensure_profile_card_meta(&mut s));
+    }
+
+    #[test]
+    fn graphics_profile_auto_and_manual_overrides() {
+        assert!(GraphicsProfile::Auto.is_light(true));
+        assert!(!GraphicsProfile::Auto.is_light(false));
+        assert!(GraphicsProfile::Light.is_light(false));
+        assert!(!GraphicsProfile::Full.is_light(true));
+        assert_eq!(GraphicsProfile::parse("invalid"), GraphicsProfile::Auto);
+    }
+
+    #[test]
+    fn light_graphics_disables_effects_without_overwriting_preferences() {
+        let mut s = AppSettings::default();
+        set_pref(&mut s, &["appearance", "graphicsProfile"], json!("light"));
+        set_pref(&mut s, &["appearance", "blurQuality"], json!("high"));
+        set_pref(&mut s, &["nowPlaying", "ytVideoBackground"], json!(true));
+        assert!(!blur_enabled(&s));
+        assert!(!element_blur_enabled(&s));
+        assert!(!animations_enabled(&s));
+        assert!(!ambient_enabled(&s));
+        assert!(!high_bloom_enabled(&s));
+        assert!(!animated_covers_enabled(&s));
+        assert!(!yt_video_enabled(&s));
+        assert!(!hero_auto_turn_enabled(&s));
+        assert_eq!(blur_quality(&s), BlurQuality::UltraLow);
+        set_pref(&mut s, &["appearance", "graphicsProfile"], json!("full"));
+        assert!(blur_enabled(&s));
+        assert!(animations_enabled(&s));
+        assert!(ambient_enabled(&s));
+        assert!(yt_video_enabled(&s));
+        assert_eq!(blur_quality(&s), BlurQuality::High);
     }
 
     #[test]

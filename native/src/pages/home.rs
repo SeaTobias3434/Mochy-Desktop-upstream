@@ -118,7 +118,7 @@ impl Home {
     }
 
     // updates the hero carousel cards, transitions, gacha spin, and swipe/click input
-    pub fn update_hero(&mut self, ui: &Ui, viewport_h: f32, current: Option<&SongItem>, playing: bool, time: f32) -> HeroAction {
+    pub fn update_hero(&mut self, ui: &Ui, viewport_h: f32, current: Option<&SongItem>, playing: bool, time: f32, auto_turn: bool) -> HeroAction {
         let page = match &self.feed {
             Feed::Ready(p) => Some(p),
             _ => None,
@@ -130,7 +130,7 @@ impl Home {
         self.hero.sync(page, current, personal, time);
         let scroll_y = ui.scroll_offset(id("home"));
         let scroll_p = (scroll_y / Hero::height(viewport_h).max(1.0)).clamp(0.0, 1.0);
-        self.hero.update(ui, current, playing, scroll_p, time)
+        self.hero.update(ui, current, playing, scroll_p, time, auto_turn)
     }
 
     // the frameless hero banner owns the full-bleed ambient backdrop and dissolve into PANEL

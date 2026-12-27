@@ -306,6 +306,7 @@ impl Metrics {
 
 impl Shell {
     pub fn new(_gpu: &Gpu, _renderer: &mut Renderer, wake: Wake) -> Result<Self, String> {
+        settings_prefs::init_graphics_profile(_gpu.adapter.get_info().device_type);
         let backend = Backend::start(wake.clone())?;
         backend.home();
         backend.library();
@@ -526,7 +527,7 @@ impl Shell {
 
     // takes in whatever the backend finished since the last frame, capping gpu texture uploads per frame when max_uploads is above 0
     pub fn pump(&mut self, gpu: &Gpu, renderer: &mut Renderer) {
-        self.pump_budget(gpu, renderer, 6);
+        self.pump_budget(gpu, renderer, if self.light_graphics() { 2 } else { 6 });
     }
 
     pub fn pump_all(&mut self, gpu: &Gpu, renderer: &mut Renderer) {
@@ -1126,7 +1127,7 @@ impl Shell {
                 push(Duration::from_millis(33));
             }
             // the backdrop warp drifts gently over a 48px cover, so 30hz playing and 20hz paused look just as liquid at half the gpu cost
-            if self.settings.animated_backgrounds && self.yt_video_image.is_none() {
+            if settings_prefs::ambient_enabled(&self.settings) && self.yt_video_image.is_none() {
                 push(Duration::from_millis(if self.playing() { 33 } else { 50 }));
             }
             if let Some(left) = player::controls_hide_in(self, time) {
@@ -1147,8 +1148,10 @@ impl Shell {
             if self.home.hero.is_animating(scroll_y, viewport_h) {
                 return Some(Duration::ZERO);
             }
-            if let Some(secs) = self.home.hero.next_auto_turn(scroll_y, viewport_h, time) {
-                push(Duration::from_secs_f32(secs.max(0.05)));
+            if settings_prefs::hero_auto_turn_enabled(&self.settings) {
+                if let Some(secs) = self.home.hero.next_auto_turn(scroll_y, viewport_h, time) {
+                    push(Duration::from_secs_f32(secs.max(0.05)));
+                }
             }
         }
         if !self.full_open && self.tab == Tab::Local && self.local.scanning {
@@ -1204,6 +1207,10 @@ impl Shell {
 
     pub fn set_hero(&mut self, index: usize, time: f32) {
         self.home.hero.go_to(index, time);
+    }
+
+    pub(crate) fn light_graphics(&self) -> bool {
+        settings_prefs::light_graphics(&self.settings)
     }
 
     pub fn end_frame(&mut self, renderer: &mut Renderer) {
@@ -1318,6 +1325,10 @@ impl Shell {
     }
 
     // the library on one of its tabs, for snapshots
+    pub fn snapshot_liked_count(&self) -> usize {
+        self.library.snapshot().map_or(0, |snapshot| snapshot.liked_songs.len())
+    }
+
     pub fn snapshot_library_filter(&mut self, filter: usize) {
         let _ = self.library.handle(LibraryAction::Filter(filter), &self.backend);
     }
@@ -1361,6 +1372,7 @@ impl Shell {
     }
 
     pub fn frame(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, time: f32) {
+        scene.light_graphics = self.light_graphics();
         let m = Metrics::new(scene.width(), scene.height(), self.mac, self.phone, self.insets);
         self.tick_playback(time);
         self.tick_clock(time);
@@ -1950,7 +1962,7 @@ impl Shell {
                     return;
                 }
                 let playing = self.playing();
-                match self.home.update_hero(ui, main.h, self.current.as_ref(), playing, time) {
+                match self.home.update_hero(ui, main.h, self.current.as_ref(), playing, time, settings_prefs::hero_auto_turn_enabled(&self.settings)) {
                     HeroAction::Play(song) => self.pick(song),
                     HeroAction::TogglePlay => self.toggle_play(),
                     HeroAction::Open(opened) => self.open(opened, clicked_rect),

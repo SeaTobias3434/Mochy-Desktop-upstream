@@ -199,6 +199,12 @@ pub struct Renderer {
     passes: Vec<Pass>,
     draws: Vec<Draw>,
     split_passes: bool,
+    software: Option<super::software::Software>,
+    pub software_light: bool,
+    pub last_software: bool,
+    pub last_gdi: bool,
+    software_size: (u32, u32),
+    pending_asset_uploads: bool,
     pub last_stats: RenderStats,
     pub blur_quality: blur::BlurQuality,
 }
@@ -232,6 +238,12 @@ impl Renderer {
             passes: Vec::new(),
             draws: Vec::new(),
             split_passes,
+            software: (info.device_type == wgpu::DeviceType::Cpu).then(super::software::Software::default),
+            software_light: false,
+            last_software: false,
+            last_gdi: false,
+            software_size: (0, 0),
+            pending_asset_uploads: false,
             last_stats: RenderStats::default(),
             blur_quality: blur::BlurQuality::default(),
         }
@@ -241,12 +253,15 @@ impl Renderer {
     pub fn upload_image_premul(&mut self, gpu: &Gpu, width: u32, height: u32, premul_rgba: &[u8]) -> ImageId {
         let tex = owned_texture(gpu, &self.pipes, width, height, LAYER_FORMAT, wgpu::TextureUsages::COPY_DST);
         write_pixels(gpu, &tex.texture, 0, 0, width, height, 4, premul_rgba);
+        self.pending_asset_uploads = true;
         let slot = self.images.iter().position(Option::is_none).unwrap_or_else(|| {
             self.images.push(None);
             self.images.len() - 1
         });
         self.images[slot] = Some(tex);
-        ImageId(slot as u32)
+        let id = ImageId(slot as u32);
+        if let Some(cpu) = &mut self.software { cpu.image(id, width, height, premul_rgba); }
+        id
     }
 
     // straight (not premultiplied) rgba8 pixels in, a picture the scene can draw out
@@ -260,15 +275,19 @@ impl Renderer {
             }
         }
         write_pixels(gpu, &tex.texture, 0, 0, width, height, 4, &pixels);
+        self.pending_asset_uploads = true;
         let slot = self.images.iter().position(Option::is_none).unwrap_or_else(|| {
             self.images.push(None);
             self.images.len() - 1
         });
         self.images[slot] = Some(tex);
-        ImageId(slot as u32)
+        let id = ImageId(slot as u32);
+        if let Some(cpu) = &mut self.software { cpu.image(id, width, height, &pixels); }
+        id
     }
 
     pub fn remove_image(&mut self, id: ImageId) {
+        if let Some(cpu) = &mut self.software { cpu.remove(id); }
         if let Some(slot) = self.images.get_mut(id.0 as usize) {
             if let Some(old) = slot.take() {
                 old.texture.destroy();
@@ -311,6 +330,9 @@ impl Renderer {
     // frees offscreen targets, glyph atlases and staging buffers while hidden so metal, dx12 and vulkan return ram right away
     // call alongside text.trim_background() so the glyph cache resets to match the shrunk placeholder atlases
     pub fn trim_background(&mut self, gpu: &Gpu) {
+        if let Some(cpu) = &mut self.software { cpu.trim(); }
+        self.last_software = false;
+        self.last_gdi = false;
         self.pool.clear();
         if let Some(old) = self.root.take() {
             old.texture.destroy();
@@ -352,6 +374,8 @@ impl Renderer {
             return false;
         }
         write_pixels(gpu, &tex.texture, 0, 0, width, height, 4, pixels);
+        self.pending_asset_uploads = true;
+        if let Some(cpu) = &mut self.software { cpu.image(id, width, height, pixels); }
         true
     }
 
@@ -387,6 +411,79 @@ impl Renderer {
         with_metal_pool(|| self.render_inner(gpu, scene, text, width, height, present));
     }
 
+    // Render a normal window or headless benchmark to its real destination texture.
+    // On CPU adapters with the light profile, flat scenes can be rasterized directly
+    // and uploaded without executing the expensive general-purpose WARP shaders.
+    pub fn render_to(
+        &mut self, gpu: &Gpu, scene: &mut Scene, text: &mut TextSystem,
+        width: u32, height: u32, target: &wgpu::Texture,
+        color_space: wgpu::SurfaceColorSpace,
+    ) {
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let format = target.format();
+        let bgra = matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        let rgba = matches!(format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb);
+        let direct = (bgra || rgba)
+            && color_space != wgpu::SurfaceColorSpace::ExtendedSrgbLinear
+            && target.usage().contains(wgpu::TextureUsages::COPY_DST);
+        if self.software_light && self.software.is_some() && super::software::Software::flat(scene) && direct {
+            let t0 = std::time::Instant::now();
+            scene.finish();
+            self.flush_glyphs(gpu, text);
+            let cpu = self.software.as_mut().unwrap();
+            cpu.draw(scene, width, height);
+            let t1 = std::time::Instant::now();
+            write_pixels(gpu, target, 0, 0, width, height, 4, cpu.output(bgra));
+            gpu.queue.submit([]);
+            self.pending_asset_uploads = false;
+            self.last_stats = RenderStats {
+                passes: 1, render_passes: 0, draws: scene.cmds.len(), quads: scene.quads.len(),
+                plan_us: (t1-t0).as_micros() as u64, submit_us: t1.elapsed().as_micros() as u64,
+                ..RenderStats::default()
+            };
+            self.last_software = true;
+            self.last_gdi = false;
+            self.software_size = (width, height);
+            self.pool.end_frame();
+            text.end_frame();
+        } else {
+            self.render(gpu, scene, text, width, height, Some((&view, format, color_space)));
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn can_gdi(&self, scene: &Scene) -> bool {
+        self.software_light && self.software.is_some() && super::software::Software::flat(scene)
+    }
+
+    #[cfg(windows)]
+    pub fn render_gdi(
+        &mut self, gpu: &Gpu, scene: &mut Scene, text: &mut TextSystem,
+        width: u32, height: u32, present: impl FnOnce(&[u8]) -> bool,
+    ) -> bool {
+        if !self.can_gdi(scene) { return false; }
+        let t0 = std::time::Instant::now();
+        scene.finish();
+        self.flush_glyphs(gpu, text);
+        let cpu = self.software.as_mut().unwrap();
+        cpu.draw(scene, width, height);
+        let t1 = std::time::Instant::now();
+        if !present(cpu.output(true)) { return false; }
+        // Retire any asset uploads (not the window bitmap) asynchronously.
+        if std::mem::take(&mut self.pending_asset_uploads) { gpu.queue.submit([]); }
+        self.last_stats = RenderStats {
+            passes: 1, render_passes: 0, draws: scene.cmds.len(), quads: scene.quads.len(),
+            plan_us: (t1-t0).as_micros() as u64, submit_us: t1.elapsed().as_micros() as u64,
+            ..RenderStats::default()
+        };
+        self.last_software = true;
+        self.last_gdi = true;
+        self.software_size = (width, height);
+        self.pool.end_frame();
+        text.end_frame();
+        true
+    }
+
     fn render_inner(
         &mut self,
         gpu: &Gpu,
@@ -396,6 +493,8 @@ impl Renderer {
         height: u32,
         present: Option<(&wgpu::TextureView, wgpu::TextureFormat, wgpu::SurfaceColorSpace)>,
     ) {
+        self.last_software = false;
+        self.last_gdi = false;
         scene.finish();
         let t0 = std::time::Instant::now();
         self.ensure_root(gpu, width.max(1), height.max(1));
@@ -435,6 +534,7 @@ impl Renderer {
             let t3 = std::time::Instant::now();
             (render_passes, (t2 - t1).as_micros() as u64, (t3 - t2).as_micros() as u64)
         };
+        self.pending_asset_uploads = false;
         self.last_stats = RenderStats {
             passes: self.passes.len(),
             render_passes,
@@ -458,6 +558,17 @@ impl Renderer {
 
     // the last rendered frame as straight rgba8, for snapshots
     pub fn read_pixels(&self, gpu: &Gpu) -> Option<(u32, u32, Vec<u8>)> {
+        if self.last_software {
+            let cpu = self.software.as_ref()?;
+            let (w,h) = self.software_size;
+            let mut pixels = Vec::with_capacity(cpu.pixels.len()*4);
+            for &p in &cpu.pixels {
+                let [r,g,b,a] = p.to_le_bytes();
+                let un = |c: u8| if a>0 { ((c as u32 * 255 + a as u32/2)/a as u32).min(255) as u8 } else { 0 };
+                pixels.extend_from_slice(&[un(r),un(g),un(b),a]);
+            }
+            return Some((w,h,pixels));
+        }
         let root = self.root.as_ref()?;
         let row = (root.width * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -508,6 +619,7 @@ impl Renderer {
     }
 
     fn flush_glyphs(&mut self, gpu: &Gpu, text: &mut TextSystem) {
+        if let Some(cpu) = &mut self.software { cpu.glyphs(text); }
         let need_mask_upload = text.uploads.iter().any(|u| !u.color);
         let need_color_upload = text.uploads.iter().any(|u| u.color);
         if std::mem::take(&mut text.clear_mask) {
@@ -540,6 +652,7 @@ impl Renderer {
             let old = std::mem::replace(&mut self.glyph_color, fresh);
             old.texture.destroy();
         }
+        self.pending_asset_uploads |= !text.uploads.is_empty();
         for u in text.uploads.drain(..) {
             let (tex, bpp) = if u.color { (&self.glyph_color.texture, 4) } else { (&self.glyph_mask.texture, 1) };
             write_pixels(gpu, tex, u.x, u.y, u.w, u.h, bpp, &u.data);
