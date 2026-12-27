@@ -1173,7 +1173,7 @@ impl Running {
 
     // how often live motion may draw when it shouldn't run at the screen's full rate, none when it can
     fn frame_cap(&self) -> Option<Duration> {
-        (self.software || self.shell.is_restricted()).then_some(CAPPED_FRAME)
+        (self.software || self.shell.is_restricted() || self.shell.light_graphics()).then_some(CAPPED_FRAME)
     }
 
     // carries out what the shell asked of the window, from a button, a shortcut, the tray or mpris
@@ -1882,6 +1882,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         text.layout_hits = 0;
         let (start, mut cpu, mut ui_s, mut ren_s) = (Instant::now(), 0.0, 0.0, 0.0);
         let (mut plan_us, mut encode_us, mut submit_us) = (0u64, 0u64, 0u64);
+        let mut frame_times = Vec::with_capacity(n as usize);
         for i in 0..n {
             let mut step = || {
                 let frame = Instant::now();
@@ -1902,6 +1903,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
                 encode_us += renderer.last_stats.encode_us;
                 submit_us += renderer.last_stats.submit_us;
                 let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
+                frame_times.push(frame.elapsed().as_secs_f64() * 1000.0);
             };
             #[cfg(target_os = "macos")]
             objc2::rc::autoreleasepool(|_| step());
@@ -1912,6 +1914,14 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         let (total, cpu) = (per(start.elapsed().as_secs_f64()), per(cpu));
         println!("{n} frames at {pw}x{ph}: {total:.2} ms each, {cpu:.2} ms of it building and submitting, the rest waiting on the gpu");
         if profile {
+            if !frame_times.is_empty() {
+                frame_times.sort_by(f64::total_cmp);
+                let percentile = |p: f64| frame_times[((frame_times.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+                println!("frame times: p50={:.2}ms p95={:.2}ms p99={:.2}ms max={:.2}ms; over 33.3ms={}/{}",
+                    percentile(0.50), percentile(0.95), percentile(0.99), frame_times[frame_times.len() - 1],
+                    frame_times.iter().filter(|&&ms| ms > 33.3).count(), n);
+            }
+            println!("graphics profile: {}", if shell.light_graphics() { "light" } else { "full" });
             let s = renderer.last_stats;
             let nf = n.max(1) as f64;
             println!(
