@@ -13,6 +13,7 @@ mod progressive;
 mod renderer;
 mod runtime;
 mod scene;
+mod software;
 mod schedule;
 mod text;
 
