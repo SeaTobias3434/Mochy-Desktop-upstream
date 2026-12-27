@@ -59,16 +59,6 @@ jobs:
         run: cargo test --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
       - name: Build native x64 executable
         run: cargo build --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --bin mochy-native
-      - name: Low graphics performance check (software GPU)
-        shell: pwsh
-        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output graphics-benchmark -Frames 60 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048
-      - name: Upload graphics benchmark metrics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: mochy-low-graphics-benchmark
-          path: graphics-benchmark/
-          if-no-files-found: warn
       - name: Upload x64 app for Windows 11 smoke test
         uses: actions/upload-artifact@v4
         with:
@@ -76,6 +66,20 @@ jobs:
           path: native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe
           if-no-files-found: error
           retention-days: 7
+      - name: Low graphics performance check (software GPU)
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output graphics-benchmark -Frames 60 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -Require30Fps
+      - name: Scrolling performance check (software GPU, 100 tracks)
+        if: success()
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output graphics-benchmark/motion -Frames 120 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -Motion -LightOnly -Require30Fps
+      - name: Upload graphics benchmark metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochy-low-graphics-benchmark
+          path: graphics-benchmark/
+          if-no-files-found: warn
 
   windows-11:
     name: Render x64 app on Windows 11 (ARM emulation)
