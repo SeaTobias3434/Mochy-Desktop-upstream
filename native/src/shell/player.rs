@@ -401,7 +401,7 @@ fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         scene.push_layer(Layer::new(col_rect).mask(Mask::linear((cw - DISSOLVE, 0.0), (cw, 0.0), 1.0, 0.0).eased()));
 
         // below youtube video, melt into its calm bottom edge color instead of a moving blurred reflection
-        if yt_active {
+        if yt_active || shell.light_graphics() {
             scene.fill(
                 bot_rect,
                 0.0,
@@ -436,7 +436,7 @@ fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
         // progressive blur across the lower transition so artwork dissolves silkily behind the controls
         let seam_h = (sq * 0.30).clamp(96.0, 175.0);
-        if !yt_active {
+        if !yt_active && !shell.light_graphics() {
             let prog_y = (sq - seam_h).max(0.0);
             let prog_rect = Rect::new(0.0, prog_y, cw, h - prog_y);
             scene.backdrop(Backdrop::progressive(prog_rect, 38.0, Edge::Bottom).ramp(0.62));
@@ -456,7 +456,7 @@ fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         scene.pop_layer();
 
         // soft right edge progressive blur melting the cover into the lyrics backdrop
-        if !yt_active {
+        if !yt_active && !shell.light_graphics() {
             let band = Backdrop::progressive(Rect::new(cw - DISSOLVE - 50.0, 0.0, DISSOLVE + 110.0, h), 54.0, Edge::Right);
             scene.backdrop(band.mask(Mask::linear((cw, 0.0), (cw + 60.0, 0.0), 1.0, 0.0)));
         }
@@ -479,6 +479,14 @@ pub(super) fn wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h:
     let full = Rect::new(0.0, 0.0, w, h);
     let s = scene.scale();
     let soft = cover_fade::cover(ui, id("fp-wash"), url, anim, |u| shell.images.soft(&shell.backend, u));
+    if shell.light_graphics() {
+        scene.fill(full, 0.0, Color::hex(0x141414));
+        for (image, alpha) in [soft.under, soft.over].into_iter().flatten() {
+            scene.image(image, full, 0.0, alpha);
+        }
+        scene.fill(full, 0.0, Color::BLACK.with_alpha(0.45));
+        return;
+    }
     let Some(warp_shader) = shell.warp.as_ref() else {
         scene.fill(full, 0.0, Color::hex(0x141414));
         return;
@@ -486,7 +494,7 @@ pub(super) fn wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h:
     if soft.gap() > 0.001 {
         scene.fill(full, 0.0, Color::hex(0x141414));
     }
-    let warp_t = if shell.settings.animated_backgrounds { time } else { 0.0 };
+    let warp_t = if super::settings_prefs::ambient_enabled(&shell.settings) { time } else { 0.0 };
     // two quarter size passes only while a skip fades, one the rest of the time
     for (soft, alpha) in [soft.under, soft.over].into_iter().flatten() {
         let warp = warp_shader.effect().float2("resolution", w * s, h * s).float("time", warp_t).float("zoom", WARP_ZOOM).image_stretched("image", soft);

@@ -3,8 +3,8 @@
 use super::devices;
 use super::settings_integrations::{self, IntegrationsUi};
 use super::settings_prefs::{
-    animated_covers_enabled, animations_enabled, autoplay_enabled, background_restriction_enabled, blur_enabled, blur_quality, build_eq_settings,
-    canvas_background_enabled, canvas_high_quality, element_blur_enabled, eq_gains, high_bloom_enabled, pref_bool, pref_f32, pref_str,
+    animated_covers_enabled, animations_enabled, autoplay_enabled, background_restriction_enabled, blur_enabled, build_eq_settings,
+    canvas_high_quality, eq_gains, graphics_profile, pref_bool, pref_f32, pref_str, GraphicsProfile,
     romanize_enabled, search_matches, set_eq_gains, set_pref, square_player, yt_video_enabled, Category, EQ_FREQS, EQ_LABELS, EQ_PRESETS,
 };
 use super::transition_picture;
@@ -1246,7 +1246,7 @@ fn transition_section<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
 
 fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let size = (shell.settings.lyrics_size as f32).clamp(0.8, 1.35);
-    let high_bloom = high_bloom_enabled(&shell.settings);
+    let high_bloom = pref_bool(&shell.settings, &["nowPlaying", "lyricsHighBloom"], shell.settings.lyrics_glow);
     let romanize = romanize_enabled(&shell.settings);
     // the switch shows what was picked, and data saver can still keep covers still without flipping it
     let anim_covers = pref_bool(&shell.settings, &["nowPlaying", "animatedCovers"], true);
@@ -1314,7 +1314,7 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
     let (r_hq, f_hq) = toggle_row(ui, id("np-anim-hq"), Some("expand"), "High quality animated covers", hq_cov);
     let yt_vid = pref_bool(&shell.settings, &["nowPlaying", "ytVideoBackground"], false);
     let (r_yt, f_yt) = toggle_row(ui, id("np-yt-vid"), Some("play"), "YouTube video background", yt_vid);
-    let canvas_bg = canvas_background_enabled(&shell.settings);
+    let canvas_bg = pref_bool(&shell.settings, &["nowPlaying", "canvasBackground"], true);
     let (r_cbg, f_cbg) = toggle_row(ui, id("np-canvas-bg"), Some("sparkles"), "Show it behind the player too", canvas_bg);
     let style = player_style_section(shell, ui, dirty);
     if f_cbg {
@@ -1391,7 +1391,7 @@ fn render_now_playing<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> E
         .child(page_title("Now playing"))
         .child(section_title("Player style"))
         .child(style)
-        .child(section_title("Lyrics & Artwork"))
+        .child(section_title(if shell.light_graphics() { "Lyrics & Artwork (visual effects paused)" } else { "Lyrics & Artwork" }))
         .child(
             col()
                 .w_full()
@@ -1570,9 +1570,11 @@ fn tray_rows<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool, group: El<'a>
 
 fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let cover_r = pref_f32(&shell.settings, &["appearance", "coverRadius"], 14.0).clamp(0.0, 24.0);
-    let blur = blur_enabled(&shell.settings);
-    let el_blur = element_blur_enabled(&shell.settings);
-    let anim = animations_enabled(&shell.settings);
+    let profile = graphics_profile_row(shell, ui, dirty);
+    // Display the stored full-mode preferences, not the temporary light overrides.
+    let blur = pref_bool(&shell.settings, &["appearance", "blur"], true);
+    let el_blur = pref_bool(&shell.settings, &["appearance", "elementBlur"], true);
+    let anim = pref_bool(&shell.settings, &["appearance", "animations"], true);
     let sq = square_player(&shell.settings);
     let amb = shell.settings.animated_backgrounds;
 
@@ -1656,6 +1658,8 @@ fn render_appearance<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El
     col()
         .w_full()
         .child(page_title("Customisation"))
+        .child(card_group().child(profile))
+        .child(section_title("Full-mode visual preferences"))
         .child(
             col()
                 .w_full()
@@ -1732,10 +1736,60 @@ fn language_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> 
     col().w_full().px(14.0).py(10.0).gap(6.0).child(copy).child(pills_container)
 }
 
+// Automatic selects light graphics for resource-constrained desktops.
+fn graphics_profile_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
+    let options = [(GraphicsProfile::Auto, "auto", "Auto"), (GraphicsProfile::Light, "light", "Light"), (GraphicsProfile::Full, "full", "Full")];
+    let mut pills = row().gap(6.0);
+    for (idx, (mode, value, label)) in options.into_iter().enumerate() {
+        let me = id_at("ap-profile", idx);
+        if ui.clicked(me) && graphics_profile(&shell.settings) != mode {
+            let was_light = shell.light_graphics();
+            set_pref(&mut shell.settings, &["appearance", "graphicsProfile"], json!(value));
+            *dirty = true;
+            ui.keep_moving();
+            // A return to full graphics can restore the active song's previously selected video/cover.
+            if was_light && !shell.light_graphics() {
+                if let Some(song) = shell.current.clone() {
+                    let hq = canvas_high_quality(&shell.settings);
+                    if animated_covers_enabled(&shell.settings) { shell.backend.canvas(song.clone(), hq); }
+                    if yt_video_enabled(&shell.settings) { shell.backend.video_stream(song, hq); }
+                }
+                if animated_covers_enabled(&shell.settings) {
+                    let hq = canvas_high_quality(&shell.settings);
+                    if let Some((aid, url)) = shell.artist.as_ref().and_then(|a| Some((a.id.clone(), a.video()?.to_string()))) {
+                        shell.backend.artist_clip(&aid, &url, hq);
+                    }
+                    if let Some(page) = shell.route.as_ref() {
+                        if let Some(Ok(col_data)) = &page.loaded {
+                            let key = format!("{:?}", page.opened.id);
+                            let is_album = matches!(page.opened.id, crate::backend::CollectionId::Album(_));
+                            shell.backend.collection_canvas(key, col_data.title.clone(), col_data.subtitle.clone(), is_album, col_data.songs.first().cloned(), hq);
+                        }
+                    }
+                }
+            }
+        }
+        pills = pills.child(action_pill(ui, me, label, false, graphics_profile(&shell.settings) == mode));
+    }
+    let note = if shell.light_graphics() {
+        "Light active: static effects, 30 fps motion. Full preferences are preserved."
+    } else {
+        "Full active: use Light on slower PCs."
+    };
+    col().w_full().px(14.0).py(10.0).gap(6.0)
+        .child(text("Graphics profile", bold(14.0, TEXT)))
+        .child(pills)
+        .child(text(note, font(12.5, TEXT_SECONDARY)).wrap())
+}
+
 // three pills for how sharp blurs are, with a line under saying what the picked one costs
 fn blur_quality_row<'a>(shell: &mut Shell, ui: &mut Ui, dirty: &mut bool) -> El<'a> {
     let opts = [(BlurQuality::UltraLow, "ultraLow", "Ultra low"), (BlurQuality::Low, "low", "Low"), (BlurQuality::High, "high", "High")];
-    let current = blur_quality(&shell.settings);
+    let current = match pref_str(&shell.settings, &["appearance", "blurQuality"], "ultraLow") {
+        "low" => BlurQuality::Low,
+        "high" => BlurQuality::High,
+        _ => BlurQuality::UltraLow,
+    };
     let mut pills = row().gap(6.0);
     for (idx, (quality, value, label)) in opts.into_iter().enumerate() {
         let me = id_at("ap-bq", idx);
