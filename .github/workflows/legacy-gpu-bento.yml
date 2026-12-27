@@ -1,0 +1,387 @@
+name: Legacy GPU and Bento performance
+on:
+  push:
+    branches: ['perf/legacy-gpu-bento']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apply reviewable graphics patch
+        shell: bash
+        run: |
+          cat > legacy-gpu.patch <<'PATCH_EOF'
+          --- a/native/Cargo.toml
+          +++ b/native/Cargo.toml
+          @@ -15,7 +15,7 @@
+           path = "src/bin/mochy_mcp.rs"
+           
+           [dependencies]
+          -wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "glsl", "naga-ir", "metal", "vulkan", "dx12"] }
+          +wgpu = { version = "30", default-features = false, features = ["std", "wgsl", "glsl", "naga-ir", "metal", "vulkan", "dx12", "gles"] }
+           winit = "0.30.13"
+           pollster = "0.4"
+           bytemuck = { version = "1", features = ["derive"] }
+          --- a/native/src/gfx/mod.rs
+          +++ b/native/src/gfx/mod.rs
+          @@ -85,7 +85,7 @@
+               fallback: bool,
+           }
+           
+          -// picks a safe backend order per platform, preferring dx12 on windows so buggy legacy intel vulkan drivers are never loaded
+          +// Prefer native DX12, then legacy Windows OpenGL (WGL), then Vulkan, then software.
+           fn gpu_attempts(windows: bool, requested: Option<wgpu::Backends>, env_power: Option<wgpu::PowerPreference>, force_software: bool) -> Vec<GpuAttempt> {
+               let pref = env_power.unwrap_or(wgpu::PowerPreference::HighPerformance);
+               let alt = match pref {
+          @@ -109,6 +109,8 @@
+                   return vec![
+                       GpuAttempt { backends: wgpu::Backends::DX12, power: pref, fallback: false },
+                       GpuAttempt { backends: wgpu::Backends::DX12, power: alt, fallback: false },
+          +            GpuAttempt { backends: wgpu::Backends::GL, power: pref, fallback: false },
+          +            GpuAttempt { backends: wgpu::Backends::GL, power: alt, fallback: false },
+                       GpuAttempt { backends: wgpu::Backends::VULKAN, power: pref, fallback: false },
+                       GpuAttempt { backends: wgpu::Backends::DX12, power: wgpu::PowerPreference::None, fallback: true },
+                   ];
+          @@ -121,6 +123,15 @@
+                   GpuAttempt { backends: wgpu::Backends::PRIMARY, power: alt, fallback: false },
+                   GpuAttempt { backends: wgpu::Backends::PRIMARY, power: wgpu::PowerPreference::None, fallback: true },
+               ]
+          +}
+          +
+          +// DX12 may return WARP even without force_fallback_adapter. Keep looking
+          +// for a hardware adapter instead of prematurely accepting that CPU adapter.
+          +fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+          +    let name = info.name.to_ascii_lowercase();
+          +    info.device_type == wgpu::DeviceType::Cpu || name.contains("basic render driver")
+          +        || name.contains("llvmpipe") || name.contains("softpipe") || name.contains("swiftshader")
+          +        || name.contains("gdi generic")
+           }
+           
+           // builds one isolated backend instance and defaults dx12 to windows builtin fxc so stray dxcompiler dlls on path never break startup
+          @@ -178,6 +189,10 @@
+                               continue;
+                           }
+                       };
+          +            if cfg!(windows) && !attempt.fallback && is_software_adapter(&adapter.get_info()) {
+          +                log(&format!("gpu try {:?}: software adapter deferred", attempt.backends));
+          +                continue;
+          +            }
+                       if surface.get_capabilities(&adapter).formats.is_empty() {
+                           last_err = String::from("This graphics adapter has no supported window formats.");
+                           log(&format!("gpu try {:?} (fallback={}) had no surface formats", attempt.backends, attempt.fallback));
+          @@ -221,6 +236,10 @@
+                               continue;
+                           }
+                       };
+          +            if cfg!(windows) && !attempt.fallback && is_software_adapter(&adapter.get_info()) {
+          +                eprintln!("gpu try {:?}: software adapter deferred", attempt.backends);
+          +                continue;
+          +            }
+                       match device_for(&adapter, Arc::new(|msg| eprintln!("{msg}"))) {
+                           Ok((device, queue)) => return Ok(Self { instance, adapter, device, queue }),
+                           Err(e) => last_err = e,
+          @@ -237,15 +256,17 @@
+               #[test]
+               fn windows_defaults_to_dx12_before_vulkan_and_warp_fallback() {
+                   let plan = gpu_attempts(true, None, None, false);
+          -        assert_eq!(plan.len(), 4);
+          +        assert_eq!(plan.len(), 6);
+                   assert_eq!(plan[0].backends, wgpu::Backends::DX12);
+                   assert!(!plan[0].fallback);
+                   assert!(!plan[0].backends.contains(wgpu::Backends::VULKAN));
+                   assert_eq!(plan[1].backends, wgpu::Backends::DX12);
+          -        assert_eq!(plan[2].backends, wgpu::Backends::VULKAN);
+          +        assert_eq!(plan[2].backends, wgpu::Backends::GL);
+          +        assert_eq!(plan[3].backends, wgpu::Backends::GL);
+                   assert!(!plan[2].fallback);
+          -        assert_eq!(plan[3].backends, wgpu::Backends::DX12);
+          -        assert!(plan[3].fallback);
+          +        assert_eq!(plan[4].backends, wgpu::Backends::VULKAN);
+          +        assert_eq!(plan[5].backends, wgpu::Backends::DX12);
+          +        assert!(plan[5].fallback);
+               }
+           
+               #[test]
+          --- a/native/src/gfx/software.rs
+          +++ b/native/src/gfx/software.rs
+          @@ -35,11 +35,25 @@
+               }
+           }
+           
+          +// A strip is reusable only if its exact painter-ordered quads and background
+          +// are unchanged. Texture uploads invalidate strips; comparisons are byte-exact.
+          +#[derive(Default)]
+          +struct BandCache {
+          +    keys: Vec<(QuadTex, Quad)>,
+          +    scratch: Vec<(QuadTex, Quad)>,
+          +    valid: bool,
+          +}
+          +
+           #[derive(Default)]
+           pub(super) struct Software {
+               mask: Sprite, color: Sprite, images: HashMap<ImageId, Sprite>,
+               pub pixels: Vec<u32>,
+               pub presentation: Vec<u32>,
+          +    bands: Vec<BandCache>,
+          +    dimensions: (usize, usize),
+          +    background: u32,
+          +    presentation_valid: bool,
+          +    bgra: bool,
+           }
+           
+           #[inline] fn byte(v: f32) -> u32 { (v.clamp(0.0,1.0)*255.0+0.5) as u32 }
+          @@ -79,10 +93,19 @@
+           #[inline] fn bound(v:f32,n:usize)->usize { ((v-0.5).ceil() as usize).min(n) }
+           
+           impl Software {
+          -    pub fn image(&mut self,id:ImageId,w:u32,h:u32,data:&[u8]) { self.images.insert(id,Sprite::new(w,h,4,data)); }
+          -    pub fn remove(&mut self,id:ImageId) { self.images.remove(&id); }
+          -    pub fn trim(&mut self) { self.pixels=Vec::new(); self.presentation=Vec::new(); self.mask=Sprite::default(); self.color=Sprite::default(); }
+          +    pub fn image(&mut self,id:ImageId,w:u32,h:u32,data:&[u8]) { self.invalidate(); self.images.insert(id,Sprite::new(w,h,4,data)); }
+          +    pub fn remove(&mut self,id:ImageId) { self.invalidate(); self.images.remove(&id); }
+          +    pub fn trim(&mut self) { self.invalidate(); self.bands.clear(); self.dimensions=(0,0); self.pixels=Vec::new(); self.presentation=Vec::new(); self.mask=Sprite::default(); self.color=Sprite::default(); }
+          +    fn invalidate(&mut self) {
+          +        for band in &mut self.bands { band.valid=false; }
+          +        self.presentation_valid=false;
+          +    }
+               pub fn glyphs(&mut self,text:&TextSystem) {
+          +        if text.clear_mask || text.clear_color || !text.uploads.is_empty()
+          +            || self.mask.w != text.mask_size() as usize
+          +            || (self.color.w>0 && self.color.w != text.color_size() as usize) {
+          +            self.invalidate();
+          +        }
+                   self.mask.resize(text.mask_size() as usize,1,text.clear_mask);
+                   if text.uploads.iter().any(|u|u.color) || self.color.w>0 {
+                       self.color.resize(text.color_size() as usize,4,text.clear_color);
+          @@ -97,50 +120,87 @@
+           
+               pub fn draw(&mut self,scene:&Scene,w:u32,h:u32) {
+                   let (w,h)=(w as usize,h as usize);
+          +        const STRIP: usize = 64;
+          +        if w == 0 || h == 0 { self.pixels.clear(); self.bands.clear(); self.dimensions=(0,0); self.presentation_valid=false; return; }
+                   self.pixels.resize(w*h,0);
+                   let bg=rgba(scene.background.premul());
+          -        let quads=&scene.quads; let cmds=&scene.cmds;
+          +        if self.dimensions != (w,h) || self.background != bg {
+          +            self.invalidate();
+          +            self.dimensions=(w,h); self.background=bg;
+          +        }
+          +        self.bands.resize_with(h.div_ceil(STRIP),BandCache::default);
+          +        // Build only the quads that can intersect each horizontal strip.
+          +        for band in &mut self.bands { band.scratch.clear(); }
+          +        for cmd in &scene.cmds {
+          +            let Cmd::Quads{start,end,tex}=*cmd else {continue};
+          +            for q in &scene.quads[start as usize..end as usize] {
+          +                let rotated=q.params[0]==KIND_IMAGE && q.grad[0]!=0.0;
+          +                let pad=2.0+q.params[3].max(0.0);
+          +                let lo=if rotated {0} else {((q.rect[1]-pad).max(q.clip[1]).floor().max(0.0) as usize/STRIP).min(self.bands.len())};
+          +                let hi=if rotated {self.bands.len()} else {((q.rect[1]+q.rect[3]+pad).min(q.clip[3]).ceil().max(0.0) as usize).div_ceil(STRIP).min(self.bands.len())};
+          +                if lo>=hi {continue;}
+          +                for band in &mut self.bands[lo..hi] { band.scratch.push((tex,*q)); }
+          +            }
+          +        }
+                   let (images,mask,color)=(&self.images,&self.mask,&self.color);
+          -        // Each scanline is independent; every band still visits quads in the
+          -        // original painter order. Limit worker count so audio has CPU headroom.
+          -        let render_band=|band:&mut [u32],base:usize| {
+          -            band.fill(bg);
+          -            for cmd in cmds {
+          -                let Cmd::Quads{start,end,tex}=*cmd else {continue};
+          -                let sprite=match tex {QuadTex::None=>None,QuadTex::Image(id)=>images.get(&id),
+          +        let render_band=|pixels:&mut [u32],base:usize,keys:&[(QuadTex,Quad)]| {
+          +            pixels.fill(bg);
+          +            for (tex,q) in keys {
+          +                let sprite=match *tex {QuadTex::None=>None,QuadTex::Image(id)=>images.get(&id),
+                               QuadTex::GlyphMask=>Some(mask),QuadTex::GlyphColor=>Some(color)};
+          -                for q in &quads[start as usize..end as usize] {
+          -                    draw_quad(band,w,h,base,q,sprite);
+          -                }
+          +                draw_quad(pixels,w,h,base,q,sprite);
+                       }
+                   };
+          -        let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).min(3);
+          -        if workers>1 && quads.len()>450 && h>=320 && w>0 {
+          -            // Interleave 64-row strips to spread the page's denser areas across workers.
+          -            let mut groups:Vec<Vec<(usize,&mut [u32])>>=(0..workers).map(|_|Vec::new()).collect();
+          -            for (i,band) in self.pixels.chunks_mut(w*64).enumerate() {
+          -                groups[i%workers].push((i*64,band));
+          -            }
+          +        let mut dirty=Vec::new();
+          +        for (i,(cache,pixels)) in self.bands.iter_mut().zip(self.pixels.chunks_mut(w*STRIP)).enumerate() {
+          +            let equal=cache.valid && cache.keys.len()==cache.scratch.len()
+          +                && cache.keys.iter().zip(&cache.scratch).all(|((ta,a),(tb,b))|
+          +                    ta==tb && bytemuck::bytes_of(a)==bytemuck::bytes_of(b));
+          +            if equal {continue;}
+          +            std::mem::swap(&mut cache.keys,&mut cache.scratch);
+          +            cache.valid=true;
+          +            dirty.push((i*STRIP,pixels,cache.keys.as_slice()));
+          +        }
+          +        if dirty.is_empty() {return;}
+          +        self.presentation_valid=false;
+          +        let available=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1);
+          +        let workers=available.saturating_sub(1).clamp(1,4).min(dirty.len());
+          +        if workers>1 && scene.quads.len()>350 && h>=320 {
+          +            let mut groups:Vec<Vec<_>>=(0..workers).map(|_|Vec::new()).collect();
+          +            for (i,band) in dirty.into_iter().enumerate() { groups[i%workers].push(band); }
+                       std::thread::scope(|scope| {
+                           let render=&render_band;
+                           let mut iter=groups.into_iter();
+                           let main=iter.next().unwrap();
+          -                for group in iter {
+          -                    scope.spawn(move || {for (base,band) in group {render(band,base);}});
+          -                }
+          -                for (base,band) in main {render(band,base);}
+          +                for group in iter { scope.spawn(move || {for (base,band,keys) in group {render(band,base,keys);}}); }
+          +                for (base,band,keys) in main {render(band,base,keys);}
+                       });
+          -        } else {render_band(&mut self.pixels,0);}
+          +        } else {for (base,band,keys) in dirty {render_band(band,base,keys);}}
+               }
+           
+               // Swap red/blue for native BGRA surfaces; presentation is always opaque.
+               pub fn output(&mut self,bgra:bool)->&[u8] {
+          +        if self.presentation_valid && self.bgra==bgra {return bytemuck::cast_slice(&self.presentation);}
+                   self.presentation.resize(self.pixels.len(),0);
+                   for (d,&p) in self.presentation.iter_mut().zip(&self.pixels) {
+                       *d=0xff000000|if bgra { (p&0x0000ff00)|((p&255)<<16)|((p>>16)&255) } else { p&0xffffff };
+                   }
+          +        self.presentation_valid=true; self.bgra=bgra;
+                   bytemuck::cast_slice(&self.presentation)
+               }
+          +}
+          +
+          +// Return a horizontal span whose pixel centers are safely inside the
+          +// rounded rectangle. Use the same conservative margin for all four corners;
+          +// boundaries and corner antialiasing still use the original SDF.
+          +#[inline]
+          +fn full_span(r:[f32;4],radius:f32,margin:f32,y:f32)->Option<(f32,f32)> {
+          +    let [x,t,w,h]=r;
+          +    if y<t+margin || y>t+h-margin {return None;}
+          +    let radius=radius.max(0.0).min(w.min(h)*0.5);
+          +    let inset=if y>=t+radius+margin && y<=t+h-radius-margin {margin}
+          +        else {radius+margin};
+          +    if w<=2.0*inset {None} else {Some((x+inset,x+w-inset))}
+           }
+           
+           fn draw_quad(dst:&mut [u32],w:usize,h:usize,base:usize,q:&Quad,sprite:Option<&Sprite>) {
+          @@ -199,14 +259,24 @@
+               }
+               let clip=[q.clip[0],q.clip[1],q.clip[2]-q.clip[0],q.clip[3]-q.clip[1]];
+               let (u0,v0,du,dv)=(q.uv[0],q.uv[1],(q.uv[2]-q.uv[0])/rw,(q.uv[3]-q.uv[1])/rh);
+          -    let edge=radius.max(border)+feather+1.0;
+          +    let edge=border.max(0.0)+feather.max(0.0)+1.0;
+               for y in y0..y1 {
+                   let py=y as f32+0.5;
+          -        // The interior of an opaque or translucent rounded card is just a span.
+          -        let inner=kind==KIND_SOLID && shape && clip_radius<=0.0
+          -            && py>=ry+edge && py<=ry+rh-edge;
+          -        let i0=if inner {bound(rx+edge,w).max(x0).min(x1)} else {x1};
+          -        let i1=if inner {bound(rx+rw-edge,w).max(i0).min(x1)} else {x1};
+          +        // Solid cards and rounded clips: only the antialiased edge pixels
+          +        // need the SDF. A conservative rectangular cross is fully covered.
+          +        let mut i0=x1; let mut i1=x1;
+          +        if kind==KIND_SOLID {
+          +            let shape_span=if shape {
+          +                full_span(q.rect,radius,edge,py)
+          +            } else {Some((rx,rx+rw))};
+          +            let clip_span=if clip_radius>0.0 {
+          +                full_span(clip,clip_radius,1.0,py)
+          +            } else {Some((x0 as f32,x1 as f32))};
+          +            if let (Some((sl,sr)),Some((cl,cr)))=(shape_span,clip_span) {
+          +                i0=bound(sl.max(cl),w).max(x0).min(x1);
+          +                i1=bound(sr.min(cr),w).max(i0).min(x1);
+          +            }
+          +        }
+                   if i1>i0 && border==0.0 {
+                       let row=&mut dst[(y-base)*w+i0..(y-base)*w+i1];
+                       if color>>24==255 {row.fill(color);} else {for p in row {over(p,color);}}
+          @@ -253,6 +323,26 @@
+                   assert_eq!(mul(0xffffffff,128),0x80808080);
+                   assert_eq!(mul(0x12345678,255),0x12345678);
+               }
+          +    #[test] fn strip_cache_matches_fresh_and_invalidates_on_changes() {
+          +        use super::super::{Color,Rect};
+          +        let mut cpu=Software::default();
+          +        for y in [20.0,20.0,90.0,90.0] {
+          +            let mut scene=Scene::new(); scene.begin(128.,192.,1.);
+          +            scene.background=Color::BLACK;
+          +            scene.fill(Rect::new(0.,0.,128.,192.),12.,Color::WHITE);
+          +            scene.push_clip(Rect::new(8.,8.,112.,176.),20.);
+          +            scene.fill(Rect::new(4.,y,116.,32.),10.,Color::BLACK);
+          +            scene.pop_clip();
+          +            cpu.draw(&scene,128,192);
+          +            let mut fresh=Software::default(); fresh.draw(&scene,128,192);
+          +            assert_eq!(cpu.pixels,fresh.pixels);
+          +        }
+          +        let a=cpu.output(true).to_vec();
+          +        assert_eq!(a,cpu.output(true));
+          +        assert_ne!(cpu.output(false).as_ptr(),std::ptr::null());
+          +        cpu.trim();
+          +        assert!(!cpu.presentation_valid);
+          +    }
+               #[test] fn solid_clipping() {
+                   let mut scene=Scene::new(); scene.begin(10.,10.,1.);
+                   scene.background=super::super::Color::BLACK;
+          --- a/native/src/shell/settings.rs
+          +++ b/native/src/shell/settings.rs
+          @@ -171,7 +171,8 @@
+                   .absolute(Some(18.0), Some(18.0), None, None);
+           
+               // the card takes its own clicks, so a press on its background never reaches the dim behind it and closes everything
+          -    let glass_on = blur_enabled(&shell.settings);
+          +    // The light modal is opaque: avoid blending its entire area with the background.
+          +    let glass_on = !shell.light_graphics() && blur_enabled(&shell.settings);
+               let mut card = row()
+                   .id(id("sp-card"))
+                   .w_full()
+          PATCH_EOF
+          git apply --check legacy-gpu.patch
+          git apply legacy-gpu.patch
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          key: bento-windows-x64
+      - name: Build x64 with legacy OpenGL enabled
+        shell: pwsh
+        run: cargo build --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --bin mochy-native
+      - name: Renderer and adapter regression tests
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --lib gfx::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Record executable hash
+        shell: pwsh
+        run: Get-FileHash native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mochy-legacy-gpu-x64
+          path: |
+            native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe
+            native/Cargo.lock
+            legacy-gpu.patch
+          retention-days: 1
+          if-no-files-found: error
+      - name: 4 logical threads software rendering - static
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output legacy-metrics/static -Frames 120 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -LightOnly -Require30Fps
+      - name: 4 logical threads software rendering - motion
+        if: success() || failure()
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output legacy-metrics/motion -Frames 120 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -Motion -LightOnly -Require30Fps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: legacy-gpu-metrics
+          path: legacy-metrics/
+          if-no-files-found: warn
