@@ -14,6 +14,8 @@ mod renderer;
 mod runtime;
 mod scene;
 mod software;
+#[cfg(windows)]
+pub(crate) mod gdi;
 mod schedule;
 mod text;
 

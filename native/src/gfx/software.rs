@@ -141,17 +141,36 @@ fn draw_quad(dst:&mut [u32],w:usize,h:usize,q:&Quad,sprite:Option<&Sprite>) {
         }
         return;
     }
+    // Common text path: untransformed atlas masks, no shape or rounded clip.
+    if kind == KIND_GLYPH && !shape && clip_radius <= 0.0 {
+        if let Some(s)=sprite.filter(|s|s.bpp==1 && s.w>0 && s.h>0) {
+            let (u0,v0)=(q.uv[0]*s.w as f32,q.uv[1]*s.h as f32);
+            let (du,dv)=((q.uv[2]-q.uv[0])*s.w as f32/rw,(q.uv[3]-q.uv[1])*s.h as f32/rh);
+            for y in y0..y1 {
+                let sy=((v0+(y as f32+0.5-ry)*dv) as usize).min(s.h-1);
+                let atlas=&s.data[sy*s.w..(sy+1)*s.w];
+                let row=&mut dst[y*w+x0..y*w+x1];
+                let mut u=u0+(x0 as f32+0.5-rx)*du;
+                for d in row {
+                    let a=atlas[(u as usize).min(s.w-1)] as u32;
+                    if a!=0 {over(d,mul(color,a));}
+                    u+=du;
+                }
+            }
+        }
+        return;
+    }
     let clip=[q.clip[0],q.clip[1],q.clip[2]-q.clip[0],q.clip[3]-q.clip[1]];
     let (u0,v0,du,dv)=(q.uv[0],q.uv[1],(q.uv[2]-q.uv[0])/rw,(q.uv[3]-q.uv[1])/rh);
     let edge=radius.max(border)+feather+1.0;
     for y in y0..y1 {
         let py=y as f32+0.5;
         // The interior of an opaque or translucent rounded card is just a span.
-        let inner=kind==KIND_SOLID && shape && border==0.0 && clip_radius<=0.0
+        let inner=kind==KIND_SOLID && shape && clip_radius<=0.0
             && py>=ry+edge && py<=ry+rh-edge;
         let i0=if inner {bound(rx+edge,w).max(x0).min(x1)} else {x1};
         let i1=if inner {bound(rx+rw-edge,w).max(i0).min(x1)} else {x1};
-        if i1>i0 {
+        if i1>i0 && border==0.0 {
             let row=&mut dst[y*w+i0..y*w+i1];
             if color>>24==255 {row.fill(color);} else {for p in row {over(p,color);}}
         }
