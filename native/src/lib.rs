@@ -1926,6 +1926,17 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
     draw(&mut ui, &mut shell, time - 1.0);
     draw(&mut ui, &mut shell, time);
 
+    if let Some(expected) = value("--bench-expected-liked").and_then(|v| v.parse::<usize>().ok()) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shell.snapshot_liked_count() != expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+            draw(&mut ui, &mut shell, time);
+        }
+        let actual = shell.snapshot_liked_count();
+        if actual != expected { return Err(format!("Expected {expected} liked tracks, found {actual}")); }
+        println!("benchmark liked tracks: {actual}");
+    }
+
     if let Some(n) = value("--bench").and_then(|v| v.parse::<u32>().ok()) {
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
         text.shape_misses = 0;
