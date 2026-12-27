@@ -1,0 +1,45 @@
+name: Exact player normal-light (4 threads)
+on:
+  push:
+    branches: ['perf/windows-server-ab4']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  benchmark:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mochy-bento-x64
+          run-id: 52048662634
+          github-token: ${{ github.token }}
+          path: app
+      - name: Verify exact executable and runner
+        shell: pwsh
+        run: |
+          $expected = '7efe6f8925ffa851cf42fe4abfe148112827dbfee964565a2a59418ebfd11f9a'
+          $hash = (Get-FileHash app/mochy-native.exe).Hash
+          Write-Host "SHA256: $hash"
+          if ($hash -ne $expected) { throw 'Unexpected player hash' }
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,BuildNumber,TotalVisibleMemorySize
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfLogicalProcessors
+          if ([Environment]::ProcessorCount -lt 4) { throw 'Runner lacks four logical processors' }
+      - name: Normal and light static (4 threads)
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable app/mochy-native.exe -Output ab4/static -Frames 120 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048
+      - name: Normal and light scrolling (100 tracks, 4 threads)
+        if: success() || failure()
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable app/mochy-native.exe -Output ab4/motion -Frames 120 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -Motion
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ab4-exact-metrics
+          path: ab4/
+          if-no-files-found: warn
+          retention-days: 7
