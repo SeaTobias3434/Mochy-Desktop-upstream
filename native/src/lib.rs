@@ -751,7 +751,8 @@ impl Running {
         let alpha_mode = pick_alpha_mode(&caps);
         let size = surface_size(&window);
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT |
+                (caps.usages & wgpu::TextureUsages::COPY_DST),
             format,
             color_space,
             width: size.width.max(1),
@@ -1125,10 +1126,8 @@ impl Running {
         }
         self.sync_ime(&window);
 
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let target = Some((&view, self.config.format, self.config.color_space));
-        self.renderer.render(&self.gpu, &mut self.scene, &mut self.text, size.width, size.height, target);
-        drop(view);
+        self.renderer.software_light = self.shell.light_graphics();
+        self.renderer.render_to(&self.gpu, &mut self.scene, &mut self.text, size.width, size.height, &frame.texture, self.config.color_space);
         window.pre_present_notify();
         self.gpu.queue.present(frame);
         if suboptimal {
@@ -1736,10 +1735,10 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: surface_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    let stand_in = stand_in.create_view(&wgpu::TextureViewDescriptor::default());
+
 
     let pick = args.iter().any(|a| a == "--pick");
     let pick_download = pick && shell.tab == shell::Tab::Downloads;
@@ -1749,7 +1748,8 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
         ui.begin(t, 1.0 / 60.0);
         shell.frame(ui, &mut scene, &mut text, t);
         ui.end();
-        renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format, wgpu::SurfaceColorSpace::Srgb)));
+        renderer.software_light = shell.light_graphics();
+        renderer.render_to(&gpu, &mut scene, &mut text, pw, ph, &stand_in, wgpu::SurfaceColorSpace::Srgb);
         shell.end_frame(&mut renderer);
     };
 
@@ -1890,10 +1890,20 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
                 shell.pump(&gpu, &mut renderer);
                 scene.begin(w, h, scale);
                 ui.begin(t, 1.0 / 60.0);
+                if flag("--bench-motion") {
+                    let step = (i % 60) as f32;
+                    let offset = (30.0 - (step - 30.0).abs()) * 22.0;
+                    let scroll_id = if flag("--settings") {
+                        ui::id_at("sp-pane", shell.settings_ui.category as usize)
+                    } else { ui::id("library") };
+                    ui.scroll_to(scroll_id, offset);
+                    ui.input.pointer = Some((w * 0.65, 160.0 + step * 7.0));
+                }
                 shell.frame(&mut ui, &mut scene, &mut text, t);
                 ui.end();
                 let mid = Instant::now();
-                renderer.render(&gpu, &mut scene, &mut text, pw, ph, Some((&stand_in, surface_format, wgpu::SurfaceColorSpace::Srgb)));
+                renderer.software_light = shell.light_graphics();
+                renderer.render_to(&gpu, &mut scene, &mut text, pw, ph, &stand_in, wgpu::SurfaceColorSpace::Srgb);
                 shell.end_frame(&mut renderer);
                 let done = Instant::now();
                 ui_s += (mid - frame).as_secs_f64();
@@ -1922,6 +1932,7 @@ fn headless(args: &[String], gpu_prefs: &gfx::GpuPrefs) -> Result<(), String> {
                     frame_times.iter().filter(|&&ms| ms > 33.3).count(), n);
             }
             println!("graphics profile: {}", if shell.light_graphics() { "light" } else { "full" });
+            println!("render path: {}", if renderer.last_software { "cpu-scanlines" } else { "gpu" });
             let s = renderer.last_stats;
             let nf = n.max(1) as f64;
             println!(
