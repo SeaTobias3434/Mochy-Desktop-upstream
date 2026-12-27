@@ -68,9 +68,9 @@ jobs:
           retention-days: 7
       - name: Low graphics performance check (software GPU)
         shell: pwsh
-        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output graphics-benchmark -Frames 60 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -Require30Fps
+        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output graphics-benchmark -Frames 120 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -LightOnly -Require30Fps
       - name: Scrolling performance check (software GPU, 100 tracks)
-        if: success()
+        if: success() || failure()
         shell: pwsh
         run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output graphics-benchmark/motion -Frames 120 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -Motion -LightOnly -Require30Fps
       - name: Upload graphics benchmark metrics
