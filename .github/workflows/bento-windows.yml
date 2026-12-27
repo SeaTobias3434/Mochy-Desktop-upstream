@@ -7,8 +7,21 @@ on:
       - 'native/**'
       - 'core/**'
       - 'scripts/test-bento-windows.ps1'
+      - 'scripts/test-low-graphics.ps1'
+      - '.github/workflows/bento-windows.yml'
+  pull_request:
+    branches: ['feat/desktop-playback-i18n-windows-r8']
+    paths:
+      - 'native/**'
+      - 'core/**'
+      - 'scripts/test-low-graphics.ps1'
       - '.github/workflows/bento-windows.yml'
   workflow_dispatch:
+    inputs:
+      windows10:
+        description: "Benchmark on a registered Windows 10 self-hosted runner"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -46,6 +59,16 @@ jobs:
         run: cargo test --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --all-targets
       - name: Build native x64 executable
         run: cargo build --locked --manifest-path native/Cargo.toml --target x86_64-pc-windows-msvc --bin mochy-native
+      - name: Low graphics performance check (software GPU)
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable native/target/x86_64-pc-windows-msvc/debug/mochy-native.exe -Output graphics-benchmark -Frames 60 -Software -CpuThreads 4 -PrivateMemoryLimitMiB 2048
+      - name: Upload graphics benchmark metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mochy-low-graphics-benchmark
+          path: graphics-benchmark/
+          if-no-files-found: warn
       - name: Upload x64 app for Windows 11 smoke test
         uses: actions/upload-artifact@v4
         with:
@@ -84,3 +107,27 @@ jobs:
           path: bento-snapshots/*.png
           if-no-files-found: warn
           retention-days: 7
+
+
+  windows-10-low-end:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows10
+    needs: windows-x64
+    runs-on: [self-hosted, Windows, X64, windows-10]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: mochy-bento-x64
+          path: app
+      - name: Benchmark actual Windows 10 with limited resources
+        shell: pwsh
+        run: ./scripts/test-low-graphics.ps1 -Executable app/mochy-native.exe -Output graphics-windows10 -Frames 120 -CpuThreads 4 -PrivateMemoryLimitMiB 2048 -RequireWindows10 -Require30Fps
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mochy-windows10-performance
+          path: graphics-windows10/
+          if-no-files-found: warn
