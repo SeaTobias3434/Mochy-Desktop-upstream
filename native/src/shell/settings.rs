@@ -559,17 +559,19 @@ enum BentoMotif {
 
 fn paint_bento_motif(p: &mut Painter<'_>, r: Rect, motif: BentoMotif, tint: Color) {
     p.scene.push_clip(r, 16.0);
-    p.scene.fill(
-        r,
-        16.0,
-        Fill::Radial {
-            center: (r.right() - 18.0, r.y + 18.0),
-            radius: (r.w * 0.58, r.h * 0.85),
-            inner: tint.with_alpha(0.09),
-            outer: tint.with_alpha(0.0),
-            eased: true,
-        },
-    );
+    if !p.scene.light_graphics {
+        p.scene.fill(
+            r,
+            16.0,
+            Fill::Radial {
+                center: (r.right() - 18.0, r.y + 18.0),
+                radius: (r.w * 0.58, r.h * 0.85),
+                inner: tint.with_alpha(0.09),
+                outer: tint.with_alpha(0.0),
+                eased: true,
+            },
+        );
+    }
     let fill = tint.with_alpha(0.08);
     let stroke = tint.with_alpha(0.14);
     match motif {

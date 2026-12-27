@@ -1325,6 +1325,10 @@ impl Shell {
     }
 
     // the library on one of its tabs, for snapshots
+    pub fn snapshot_liked_count(&self) -> usize {
+        self.library.snapshot().map_or(0, |snapshot| snapshot.liked_songs.len())
+    }
+
     pub fn snapshot_library_filter(&mut self, filter: usize) {
         let _ = self.library.handle(LibraryAction::Filter(filter), &self.backend);
     }
@@ -1368,6 +1372,7 @@ impl Shell {
     }
 
     pub fn frame(&mut self, ui: &mut Ui, scene: &mut Scene, text: &mut TextSystem, time: f32) {
+        scene.light_graphics = self.light_graphics();
         let m = Metrics::new(scene.width(), scene.height(), self.mac, self.phone, self.insets);
         self.tick_playback(time);
         self.tick_clock(time);
