@@ -6,7 +6,9 @@ param(
     [ValidateRange(0, 32)][int]$CpuThreads = 4,
     [ValidateRange(0, 8192)][int]$PrivateMemoryLimitMiB = 2048,
     [switch]$RequireWindows10,
-    [switch]$Require30Fps
+    [switch]$Require30Fps,
+    [switch]$Motion,
+    [switch]$LightOnly
 )
 $ErrorActionPreference = "Stop"
 $exe = (Resolve-Path $Executable).Path
@@ -86,7 +88,8 @@ public static class MochyBenchJob {
 '@
 }
 try {
-    foreach ($mode in @("full", "light")) {
+    $modes = if ($LightOnly) { @("light") } else { @("full", "light") }
+    foreach ($mode in $modes) {
         foreach ($scenario in @("library", "settings")) {
             # Never touch the real music library or configuration.
             $env:MOCHY_DATA_DIR = Join-Path $temp "$mode-$scenario"
@@ -97,10 +100,20 @@ try {
             $fixtureJson = @'
 {"settings":{"playerBarStyle":"auto","highQualityAudio":true,"normalizeVolume":true,"hideExplicit":false,"lyricsBlur":true,"lyricsGlow":true,"animatedBackgrounds":true,"lyricsSize":1,"lyricsPosition":"left","lyricsOpen":false,"playerVolume":1,"profileName":"","recentSearches":[],"lyricsProviderOrder":[],"lyricsProvidersDisabled":[],"prefs":{"onboarding":{"completed":true}}}}
 '@
+            if ($Motion) {
+                $store = $fixtureJson | ConvertFrom-Json -AsHashtable
+                $store.songs = @{}
+                foreach ($i in 1..100) {
+                    $id = "fixture-$i"
+                    $store.songs[$id] = @{id=$id;item=@{id=$id;title="Test track $i";artists=@(@{name="Test artist";id=$null});thumbnail="";duration=180};likedAt=1700000000000+$i;lastPlayedAt=$null;playCount=0}
+                }
+                $fixtureJson = $store | ConvertTo-Json -Depth 20 -Compress
+            }
             [IO.File]::WriteAllText((Join-Path $fixture "Library.json"), $fixtureJson, [Text.UTF8Encoding]::new($false))
             $cli = @("--bench", "$Frames", "--profile", "--size", "1366x768", "--scale", "1", "--tab", "library")
             if ($scenario -eq "settings") { $cli += @("--settings", "--settings-cat", "appearance") }
             if ($Software) { $cli += "--software" }
+            if ($Motion) { $cli += "--bench-motion" }
             $stdout = Join-Path $out "$mode-$scenario.txt"
             $stderr = Join-Path $out "$mode-$scenario.stderr.txt"
             $proc = Start-Process -FilePath $exe -ArgumentList $cli -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
@@ -128,6 +141,10 @@ try {
             $mean = [regex]::Match($log, 'frames at 1366x768: ([\d.]+) ms each')
             $stats = [regex]::Match($log, 'p50=([\d.]+)ms p95=([\d.]+)ms p99=([\d.]+)ms max=([\d.]+)ms; over 33.3ms=(\d+)/(\d+)')
             $passes = [regex]::Match($log, 'passes=(\d+)')
+            $path = [regex]::Match($log, 'render path: ([a-z-]+)')
+            if ($Software -and $mode -eq "light" -and $path.Groups[1].Value -ne "cpu-scanlines") {
+                throw "Expected CPU scanline path: $scenario"
+            }
             if (-not ($mean.Success -and $stats.Success -and $passes.Success)) { throw "Missing frame metrics: $mode / $scenario" }
             $parse = { param($v) [double]::Parse($v, [Globalization.CultureInfo]::InvariantCulture) }
             $results += [pscustomobject]@{
@@ -135,7 +152,7 @@ try {
                 P50Ms = (& $parse $stats.Groups[1].Value); P95Ms = (& $parse $stats.Groups[2].Value);
                 P99Ms = (& $parse $stats.Groups[3].Value); MaxMs = (& $parse $stats.Groups[4].Value);
                 SlowFrames = [int]$stats.Groups[5].Value; Frames = [int]$stats.Groups[6].Value;
-                Passes = [int]$passes.Groups[1].Value; PeakWorkingSetMiB = [Math]::Round($peakMiB, 1)
+                Passes = [int]$passes.Groups[1].Value; RenderPath = $path.Groups[1].Value; PeakWorkingSetMiB = [Math]::Round($peakMiB, 1)
             }
         }
     }
@@ -144,7 +161,7 @@ try {
     [pscustomobject]@{ OS = $os.Caption; Build = $os.BuildNumber; CPU = $cpu.Name; TotalRAMMiB = [Math]::Round($os.TotalVisibleMemorySize / 1024); LogicalCpuLimit = $CpuThreads; PrivateMemoryLimitMiB = $PrivateMemoryLimitMiB; SoftwareGPU = [bool]$Software } | ConvertTo-Json | Set-Content (Join-Path $out "environment.json")
     $full = $results | Where-Object { $_.Mode -eq "full" -and $_.Scenario -eq "settings" }
     $light = $results | Where-Object { $_.Mode -eq "light" -and $_.Scenario -eq "settings" }
-    if ($light.Passes -ge $full.Passes) { throw "Light profile did not reduce render passes in Settings." }
+    if (-not $LightOnly -and $light.Passes -ge $full.Passes) { throw "Light profile did not reduce render passes in Settings." }
     if ($Require30Fps -and ($results | Where-Object { $_.Mode -eq "light" -and $_.P95Ms -gt 33.3 })) {
         throw "Light profile missed the 30 FPS p95 target."
     }
