@@ -142,8 +142,8 @@ try {
             $stats = [regex]::Match($log, 'p50=([\d.]+)ms p95=([\d.]+)ms p99=([\d.]+)ms max=([\d.]+)ms; over 33.3ms=(\d+)/(\d+)')
             $passes = [regex]::Match($log, 'passes=(\d+)')
             $path = [regex]::Match($log, 'render path: ([a-z-]+)')
-            if ($Software -and $mode -eq "light" -and $path.Groups[1].Value -ne "cpu-scanlines") {
-                throw "Expected CPU scanline path: $scenario"
+            if ($Software -and $mode -eq "light" -and $path.Groups[1].Value -ne "cpu-gdi") {
+                throw "Expected native GDI presentation path: $scenario"
             }
             if (-not ($mean.Success -and $stats.Success -and $passes.Success)) { throw "Missing frame metrics: $mode / $scenario" }
             $parse = { param($v) [double]::Parse($v, [Globalization.CultureInfo]::InvariantCulture) }
