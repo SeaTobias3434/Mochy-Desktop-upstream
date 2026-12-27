@@ -113,7 +113,7 @@ try {
             $cli = @("--bench", "$Frames", "--profile", "--size", "1366x768", "--scale", "1", "--tab", "library")
             if ($scenario -eq "settings") { $cli += @("--settings", "--settings-cat", "appearance") }
             if ($Software) { $cli += "--software" }
-            if ($Motion) { $cli += "--bench-motion" }
+            if ($Motion) { $cli += @("--bench-motion", "--filter", "2", "--bench-expected-liked", "100") }
             $stdout = Join-Path $out "$mode-$scenario.txt"
             $stderr = Join-Path $out "$mode-$scenario.stderr.txt"
             $proc = Start-Process -FilePath $exe -ArgumentList $cli -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
