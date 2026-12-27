@@ -70,7 +70,10 @@ pub(super) struct Software {
     let (px,py)=(x-r[0]-hx,y-r[1]-hy);
     let rad=rs[match (px>0.0,py>0.0) { (false,false)=>0,(true,false)=>1,(true,true)=>2,(false,true)=>3 }].min(hx.min(hy));
     let (a,b)=(px.abs()-hx+rad,py.abs()-hy+rad);
-    a.max(b).min(0.0)+(a.max(0.0).powi(2)+b.max(0.0).powi(2)).sqrt()-rad
+    if a<=0.0 && b<=0.0 {a.max(b)-rad}
+    else if a<=0.0 {b-rad}
+    else if b<=0.0 {a-rad}
+    else {(a*a+b*b).sqrt()-rad}
 }
 #[inline] fn smooth(t:f32)->f32 { let t=t.clamp(0.0,1.0); t*t*(3.0-2.0*t) }
 #[inline] fn bound(v:f32,n:usize)->usize { ((v-0.5).ceil() as usize).min(n) }
@@ -95,15 +98,39 @@ impl Software {
     pub fn draw(&mut self,scene:&Scene,w:u32,h:u32) {
         let (w,h)=(w as usize,h as usize);
         self.pixels.resize(w*h,0);
-        self.pixels.fill(rgba(scene.background.premul()));
-        for cmd in &scene.cmds {
-            let Cmd::Quads{start,end,tex}=*cmd else { continue };
-            let sprite=match tex { QuadTex::None=>None, QuadTex::Image(id)=>self.images.get(&id),
-                QuadTex::GlyphMask=>Some(&self.mask),QuadTex::GlyphColor=>Some(&self.color) };
-            for q in &scene.quads[start as usize..end as usize] {
-                draw_quad(&mut self.pixels,w,h,q,sprite);
+        let bg=rgba(scene.background.premul());
+        let quads=&scene.quads; let cmds=&scene.cmds;
+        let (images,mask,color)=(&self.images,&self.mask,&self.color);
+        // Each scanline is independent; every band still visits quads in the
+        // original painter order. Limit worker count so audio has CPU headroom.
+        let render_band=|band:&mut [u32],base:usize| {
+            band.fill(bg);
+            for cmd in cmds {
+                let Cmd::Quads{start,end,tex}=*cmd else {continue};
+                let sprite=match tex {QuadTex::None=>None,QuadTex::Image(id)=>images.get(&id),
+                    QuadTex::GlyphMask=>Some(mask),QuadTex::GlyphColor=>Some(color)};
+                for q in &quads[start as usize..end as usize] {
+                    draw_quad(band,w,h,base,q,sprite);
+                }
             }
-        }
+        };
+        let workers=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1).min(3);
+        if workers>1 && quads.len()>450 && h>=320 && w>0 {
+            // Interleave 64-row strips to spread the page's denser areas across workers.
+            let mut groups:Vec<Vec<(usize,&mut [u32])>>=(0..workers).map(|_|Vec::new()).collect();
+            for (i,band) in self.pixels.chunks_mut(w*64).enumerate() {
+                groups[i%workers].push((i*64,band));
+            }
+            std::thread::scope(|scope| {
+                let render=&render_band;
+                let mut iter=groups.into_iter();
+                let main=iter.next().unwrap();
+                for group in iter {
+                    scope.spawn(move || {for (base,band) in group {render(band,base);}});
+                }
+                for (base,band) in main {render(band,base);}
+            });
+        } else {render_band(&mut self.pixels,0);}
     }
 
     // Swap red/blue for native BGRA surfaces; presentation is always opaque.
@@ -116,10 +143,10 @@ impl Software {
     }
 }
 
-fn draw_quad(dst:&mut [u32],w:usize,h:usize,q:&Quad,sprite:Option<&Sprite>) {
+fn draw_quad(dst:&mut [u32],w:usize,h:usize,base:usize,q:&Quad,sprite:Option<&Sprite>) {
     let [rx,ry,rw,rh]=q.rect;
     if rw<=0.0 || rh<=0.0 { return; }
-    let [kind,border,clip_radius,feather]=q.params;
+    let [kind,border,mut clip_radius,feather]=q.params;
     let radius=q.radii.iter().copied().fold(0.0,f32::max);
     let rounded=radius>0.0;
     let shape=rounded || (kind<KIND_IMAGE && (border>0.0 || feather>0.0));
@@ -130,13 +157,23 @@ fn draw_quad(dst:&mut [u32],w:usize,h:usize,q:&Quad,sprite:Option<&Sprite>) {
         (rh*0.5+pad)*cos.abs()+(rw*0.5+pad)*sin.abs()+1.0) } else {(rw*0.5+pad,rh*0.5+pad)};
     let (cx,cy)=(rx+rw*0.5,ry+rh*0.5);
     let x0=bound((cx-ex).max(q.clip[0]),w); let x1=bound((cx+ex).min(q.clip[2]),w);
-    let y0=bound((cy-ey).max(q.clip[1]),h); let y1=bound((cy+ey).min(q.clip[3]),h);
+    let y0=bound((cy-ey).max(q.clip[1]),h).max(base);
+    let y1=bound((cy+ey).min(q.clip[3]),h).min(base+dst.len()/w);
+    // The outer rounded clip applies only near its boundary; most glyphs,
+    // cards and icons are completely inside it and can use the fast span path.
+    let [cl,ct,cr,cb]=q.clip;
+    if clip_radius>0.0 && cx-ex>=cl+1.0 && cx+ex<=cr-1.0
+        && cy-ey>=ct+1.0 && cy+ey<=cb-1.0
+        && ((cx-ex>=cl+clip_radius && cx+ex<=cr-clip_radius)
+        || (cy-ey>=ct+clip_radius && cy+ey<=cb-clip_radius)) {
+        clip_radius=0.0;
+    }
     if x1<=x0 || y1<=y0 {return;}
     let color=rgba(q.color);
     let fast_solid=kind==KIND_SOLID && !shape && clip_radius<=0.0;
     if fast_solid {
         for y in y0..y1 {
-            let row=&mut dst[y*w+x0..y*w+x1];
+            let row=&mut dst[(y-base)*w+x0..(y-base)*w+x1];
             if color>>24==255 {row.fill(color);} else {for p in row {over(p,color);}}
         }
         return;
@@ -149,7 +186,7 @@ fn draw_quad(dst:&mut [u32],w:usize,h:usize,q:&Quad,sprite:Option<&Sprite>) {
             for y in y0..y1 {
                 let sy=((v0+(y as f32+0.5-ry)*dv) as usize).min(s.h-1);
                 let atlas=&s.data[sy*s.w..(sy+1)*s.w];
-                let row=&mut dst[y*w+x0..y*w+x1];
+                let row=&mut dst[(y-base)*w+x0..(y-base)*w+x1];
                 let mut u=u0+(x0 as f32+0.5-rx)*du;
                 for d in row {
                     let a=atlas[(u as usize).min(s.w-1)] as u32;
@@ -171,7 +208,7 @@ fn draw_quad(dst:&mut [u32],w:usize,h:usize,q:&Quad,sprite:Option<&Sprite>) {
         let i0=if inner {bound(rx+edge,w).max(x0).min(x1)} else {x1};
         let i1=if inner {bound(rx+rw-edge,w).max(i0).min(x1)} else {x1};
         if i1>i0 && border==0.0 {
-            let row=&mut dst[y*w+i0..y*w+i1];
+            let row=&mut dst[(y-base)*w+i0..(y-base)*w+i1];
             if color>>24==255 {row.fill(color);} else {for p in row {over(p,color);}}
         }
         for x in (x0..i0).chain(i1..x1) {
@@ -203,7 +240,7 @@ fn draw_quad(dst:&mut [u32],w:usize,h:usize,q:&Quad,sprite:Option<&Sprite>) {
                         mul(sample,color>>24)}
                 }
             };
-            over(&mut dst[y*w+x],if coverage>=1.0 {p}else{mul(p,byte(coverage))});
+            over(&mut dst[(y-base)*w+x],if coverage>=1.0 {p}else{mul(p,byte(coverage))});
         }
     }
 }
