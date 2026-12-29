@@ -18,6 +18,7 @@
   window.mochyInstallerBridge=Object.freeze({
     getDefaults:()=>call("defaults"), startInstall:req=>call("install",req),
     cancelInstall:operationId=>call("cancel",{operationId}),
+    chooseFolder:current=>call("folder",{current:current??""}),
     launchApp:()=>call("launch"),closeInstaller:()=>call("close"),
     onProgress(fn){listeners.add(fn);return ()=>listeners.delete(fn)}
   });
@@ -30,7 +31,7 @@
     });
     document.addEventListener("click",async e=>{
       if(!e.target.closest(".pathLabel + .field svg"))return;
-      const input=document.querySelector("#path"), result=await call("folder");
+      const input=document.querySelector("#path"), result=await call("folder",{current:input?.value??""});
       if(result&&input?.isConnected){input.value=result;input.dispatchEvent(new Event("input"))}
     });
   });

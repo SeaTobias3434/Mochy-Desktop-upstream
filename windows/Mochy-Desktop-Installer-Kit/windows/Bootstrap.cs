@@ -12,8 +12,8 @@ using System.Threading;
 #else
 [assembly: AssemblyDescription("Mochy Desktop Installer")]
 #endif
-[assembly: AssemblyVersion("1.0.8.0")]
-[assembly: AssemblyFileVersion("1.0.8.0")]
+[assembly: AssemblyVersion(Build.AssemblyVersion)]
+[assembly: AssemblyFileVersion(Build.AssemblyVersion)]
 
 class Bootstrap {
     [STAThread] static int Main(){

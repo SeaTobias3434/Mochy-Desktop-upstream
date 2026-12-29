@@ -34,6 +34,7 @@ export function createHostAdapter(bridge) {
         if(typeof unsubscribe==="function")unsubscribe();
       }
     },
+    chooseFolder:typeof bridge.chooseFolder==="function"?current=>bridge.chooseFolder(current):undefined,
     launchApp:()=>bridge.launchApp(),
     closeInstaller:()=>bridge.closeInstaller()
   };

@@ -22,12 +22,10 @@ function rig(savedLocale){
  vm.runInContext("globalThis=this",context);
  return {el,context};
 }
-test("modular UI inherits every simulated Settings locale, no language selector, confirms data and completes",async()=>{
- const html=await readFile(new URL("../index.html",import.meta.url),"utf8");
+test("standalone demo inherits every simulated Settings locale, no language selector, confirms data and completes",async()=>{
+ const html=await readFile(new URL("../demo.html",import.meta.url),"utf8");
  assert(!/<select\b/i.test(html));assert(!/id="language"/i.test(html));
- const modules = ["locale","messages","session","adapter-demo","adapter-host","ui"];
- const sources = await Promise.all(modules.map(name=>readFile(new URL("../src/"+name+".mjs",import.meta.url),"utf8")));
- const script = sources.map(source=>source.replace(/^import .*$/gm,"").replace(/^export /gm,"")).join("\n");
+ const script=html.match(/<script type="module">([\s\S]+?)<\/script>/)[1];
  for(const locale of ["en","pt-BR","fr","ko","es-419"]){
    const {el,context}=rig(locale);vm.runInContext(script,context);
    await Promise.resolve();await Promise.resolve();await new Promise(r=>setTimeout(r,0));

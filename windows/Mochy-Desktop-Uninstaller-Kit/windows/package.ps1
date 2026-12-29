@@ -21,6 +21,6 @@ $packed="$stage.zip"
 & $csc @flags /define:REMOVE /out:Remove.exe "/resource:$packed,package" Bootstrap.cs Product.cs Build.cs
 if($LASTEXITCODE){throw 'Removal launcher'}
 if($Test){
- & $csc "/out:$out/RemovalTests.exe" @removeFlags /target:exe /resource:player.gz,player /resource:Remove.exe,remove @sources Engine.cs "$source\RemovalTests.cs"
+ & $csc "/out:$out/RemovalTests.exe" @removeFlags /target:exe /resource:player.gz,player /resource:components.zip,components /resource:Remove.exe,remove @sources Engine.cs "$source\RemovalTests.cs"
  if($LASTEXITCODE){throw 'Removal tests'}
 }

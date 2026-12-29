@@ -93,6 +93,10 @@ sealed class Removal {
             string hash,seedHash;
             using(var k=Registry.CurrentUser.OpenSubKey(Product.Key)){
                 hash=(string)k.GetValue("RemovalHash");seedHash=(string)k.GetValue("LocaleHash");
+                string graphics=Path.Combine(Dir,"tools","graphics.json");
+                string graphicsHash=k.GetValue("GraphicsHash") as string;
+                if(graphicsHash!=null&&Profiles.Exists(graphics)&&Hash(Reserve(graphics))!=graphicsHash)
+                    throw new InvalidDataException();
             }
             if(Profiles.Exists(App)&&Hash(Reserve(App))!=Build.Hash)throw new InvalidDataException();
             if(Hash(Reserve(Self))!=hash)throw new InvalidDataException();
@@ -103,6 +107,10 @@ sealed class Removal {
                 code="unsafeData";
                 if(!CanPurge())throw new InvalidDataException();
                 Profiles.Plan(Reserve,Check);code="error";
+            }
+            for(int i=0;i<Build.Files.GetLength(0);i++){
+                string path=Path.GetFullPath(Path.Combine(Dir,Build.Files[i,0]));
+                if(Profiles.Exists(path))Reserve(path);
             }
             int main=files.Count;
             Progress("prepare",30,true);
@@ -122,8 +130,17 @@ sealed class Removal {
             if(Fail)throw new IOException("Rollback injection");
 #endif
             if(Product.Location()!=Dir)throw new InvalidDataException();
+            bool hadStartup=Product.HasStartup(App);
             Registry.CurrentUser.DeleteSubKey(Product.Key,true);
             committed=true;
+            // Clear our own Windows startup registration after commit so a pre-commit rollback leaves it intact.
+            if(hadStartup){
+                try{
+                    using(var run=Registry.CurrentUser.OpenSubKey(Product.RunKey,true)){
+                        if(run!=null)run.DeleteValue(Product.RunName,false);
+                    }
+                }catch{}
+            }
         }catch(OperationCanceledException){return new {status="cancelled",unchanged=true};}
         catch(Exception ex){
             int e=ex.HResult&65535;
@@ -134,6 +151,14 @@ sealed class Removal {
             files.Clear();
         }
         if(!committed)return new {status="failed",code=rollback?code:"error"};
+        var folders=new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        for(int i=0;i<Build.Files.GetLength(0);i++){
+            var folder=new DirectoryInfo(Path.GetDirectoryName(Path.Combine(Dir,Build.Files[i,0])));
+            while(!String.Equals(folder.FullName,Dir,StringComparison.OrdinalIgnoreCase)){
+                folders.Add(folder.FullName);folder=folder.Parent;
+            }
+        }
+        foreach(var folder in folders.Reverse())try{Product.Validate(folder);Directory.Delete(folder,false);}catch(IOException){}catch(UnauthorizedAccessException){}
         try{Directory.Delete(Dir,false);}catch{}
         Progress("finalize",99,false);
         return new {status="success",musicPreserved=true,dataOutcome=purge?"removed":"kept"};

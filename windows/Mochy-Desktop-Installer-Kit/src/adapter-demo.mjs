@@ -3,7 +3,7 @@ import {resolveAppLocale} from "./locale.mjs";
 export function createDemoAdapter({duration=7380}={}){
   return {
     mode:"demo",
-    async getDefaults(){return {installDir:"C:\\Program Files\\Mochy",desktopShortcut:true}},
+    async getDefaults(){return {installDir:"C:\\Program Files\\Mochy",desktopShortcut:true,launchOnStartup:false}},
     startInstall(request,{signal,onProgress}){
       return new Promise(resolve=>{
         let finished=false,timer;

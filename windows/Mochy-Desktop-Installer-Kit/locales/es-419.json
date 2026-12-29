@@ -3,6 +3,7 @@
   "installer": "Instalador",
   "steps": [
     "Idioma",
+    "Gráficos",
     "Instalación",
     "Progreso",
     "Finalizar"
@@ -16,7 +17,9 @@
   "installTitle": "Instala Mochy Desktop",
   "ready": "Todo listo para instalar Mochy en tu PC.",
   "location": "Ubicación de instalación",
+  "browse": "Examinar",
   "shortcut": "Crear acceso directo en el escritorio",
+  "startup": "Iniciar Mochy al encender Windows",
   "startMenu": "Mochy aparecerá en el menú Inicio.",
   "back": "Atrás",
   "install": "Instalar",
@@ -52,5 +55,16 @@
   "loading": "Preparando el instalador…",
   "notAvailable": "No disponible",
   "settingsSaveError": "No se pudo guardar el idioma.",
-  "rollbackFailed": "No se pudo revertir por completo la instalación. Contacta con soporte."
+  "rollbackFailed": "No se pudo revertir por completo la instalación. Contacta con soporte.",
+  "graphicsTitle": "Configuración gráfica",
+  "graphicsIntro": "Hemos analizado tu equipo y seleccionado la opción más adecuada para ti.",
+  "graphicsFallback": "Si tienes dudas, empieza con el modo Equilibrado.",
+  "recommended": "Recomendado",
+  "autoTitle": "Equilibrado",
+  "autoHint": "Una experiencia fluida y estable para tu equipo.",
+  "fullTitle": "Alto rendimiento",
+  "fullHint": "Prioriza la fluidez y los efectos visuales, con un mayor consumo de recursos.",
+  "lightTitle": "Compatibilidad",
+  "lightHint": "Ideal para equipos antiguos o si experimentas problemas gráficos.",
+  "graphicsLater": "Podrás cambiar esta configuración más adelante en Ajustes."
 }

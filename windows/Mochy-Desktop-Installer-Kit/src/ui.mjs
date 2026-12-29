@@ -12,11 +12,13 @@ const systemReduced=matchMedia("(prefers-reduced-motion: reduce)").matches;
 const reduced=mode!=="host" && systemReduced;
 let renderKey="",clipKey="",activeVideo=-1,clipGen=0,confettiRAF=0,settingsPreview=false,appLocale=DEFAULT_LOCALE;
 const clips={
+ graphics:"setup-loop.mp4",
  language:"greet-loop.mp4",setup:"setup-loop.mp4",progress:"progress-loop.mp4",finish:"finish.mp4",
  loading:"greet-loop.mp4",initError:"setup-loop.mp4",error:"setup-loop.mp4",settings:"greet-loop.mp4"
 };
-const globe='<svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="10" cy="10" r="8.5"/><ellipse cx="10" cy="10" rx="4" ry="8.5"/><path d="M1.5 10h17"/></svg>';
-const folder='<svg width="22" height="20" viewBox="0 0 22 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 5V3h7l3 3h10v11H1z" stroke-linejoin="round"/></svg>';
+const globe='<svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="10" cy="10" r="8.5"/><ellipse cx="10" cy="10" rx="4" ry="8.5"/><path d="M1.5 10h17"/></svg>';
+const folder='<svg width="18" height="18" viewBox="0 0 22 20" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M1 5V3h7l3 3h10v11H1z" stroke-linejoin="round"/></svg>';
+const startIcon='<svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="2.5" width="6" height="6" rx="1.2"/><rect x="11.5" y="2.5" width="6" height="6" rx="1.2"/><rect x="2.5" y="11.5" width="6" height="6" rx="1.2"/><rect x="11.5" y="11.5" width="6" height="6" rx="1.2"/></svg>';
 const check='<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 17 7 7L27 8"/></svg>';
 const alertIcon='<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M16 7v13m0 5v.2"/></svg>';
 const spacer='<span class="spacer"></span>';
@@ -85,7 +87,7 @@ function render(s){
   const key=stage+"|"+locale;
   if(renderKey!==key){
     const previousStage=renderKey.split("|")[0];renderKey=key;
-    const i=["language","setup","progress","finish"].indexOf(stage);
+    const i=["language","graphics","setup","progress","finish"].indexOf(stage);
     $("steps").style.display=i>=0?"grid":"none";
     $("steps").innerHTML=i<0?"":l.steps.map((x,j)=>'<div class="step '+(j===i?'active':j<i?'passed':'')+'"'+(j===i?' aria-current="step"':'')+'><i></i>'+x+'</div>').join("");
     const c=$("content"),f=$("footer");c.className="content";c.style.animation="none";
@@ -94,14 +96,32 @@ function render(s){
       f.innerHTML=btn("cancel",l.cancel)+spacer+btn("next",l.next,true);
       $("language").onchange=e=>{session.setLocale(e.target.value);$("language")?.focus()};
       $("next").onclick=()=>session.continue();$("cancel").onclick=closeWindow;
+    }else if(stage==="graphics"){
+      c.className="content graphics";
+      const modes=["auto","full","light"];
+      const cards=modes.map(mode=>{
+        const badge=mode===(s.recommendation??"auto")?'<span class="suggestion">'+l.recommended+'</span>':"";
+        return '<label class="modeCard"><input type="radio" name="graphics" id="gpu-'+mode+'" value="'+mode+'"'+
+          (s.graphics===mode?' checked':'')+'><span><strong>'+l[mode+'Title']+badge+'</strong><small>'+l[mode+'Hint']+'</small></span></label>';
+      }).join("");
+      c.innerHTML='<h1 id="graphicsTitle">'+l.graphicsTitle+'</h1><p>'+(s.recommendation?l.graphicsIntro:l.graphicsFallback)+
+        '</p><div class="modeList" role="radiogroup" aria-labelledby="graphicsTitle">'+cards+'</div><p class="later">'+l.graphicsLater+'</p>';
+      for(const mode of modes)$("gpu-"+mode).onchange=()=>session.setGraphics(mode);
+      f.innerHTML=btn("back",l.back)+spacer+btn("next",l.next,true);
+      $("back").onclick=()=>session.back();$("next").onclick=()=>session.continue();
     }else if(stage==="setup"){
-      c.innerHTML='<h1>'+l.installTitle+'</h1><p>'+l.ready+'</p><label class="fieldLabel pathLabel" for="path">'+l.location+'</label><div class="field">'+folder+'<input type="text" id="path" autocomplete="off"></div><label class="checkRow"><input type="checkbox" id="shortcut">'+l.shortcut+'</label><p>'+l.startMenu+'</p><p id="notice" class="notice" role="status" hidden></p><p id="error" class="alert" role="alert" hidden></p>';
+      const canBrowse=typeof adapter.chooseFolder==="function";
+      const browseBtn=canBrowse?'<button type="button" id="browse" class="browseBtn">'+l.browse+'</button>':"";
+      c.innerHTML='<h1>'+l.installTitle+'</h1><p>'+l.ready+'</p><label class="fieldLabel pathLabel" for="path">'+l.location+'</label><div class="field pathField">'+folder+'<input type="text" id="path" autocomplete="off">'+browseBtn+'</div><div class="optionsCard"><label class="toggleRow"><span class="toggleLabel">'+l.shortcut+'</span><input type="checkbox" id="shortcut" class="switch"></label><div class="rowDivider"></div><label class="toggleRow"><span class="toggleLabel">'+l.startup+'</span><input type="checkbox" id="startup" class="switch"></label><div class="rowDivider"></div><div class="infoRow">'+startIcon+'<span>'+l.startMenu+'</span></div></div><p id="notice" class="notice" role="status" hidden></p><p id="error" class="alert" role="alert" hidden></p>';
       f.innerHTML=btn("back",l.back)+spacer+btn("cancel",l.cancel)+btn("install",l.install,true);
-      $("path").value=s.installDir;$("shortcut").checked=s.desktopShortcut;
-      $("path").oninput=e=>session.setInstallDir(e.target.value);$("shortcut").onchange=e=>session.setDesktopShortcut(e.target.checked);
+      $("path").value=s.installDir;$("shortcut").checked=s.desktopShortcut;$("startup").checked=s.launchOnStartup;
+      $("path").oninput=e=>session.setInstallDir(e.target.value);
+      $("shortcut").onchange=e=>session.setDesktopShortcut(e.target.checked);
+      $("startup").onchange=e=>session.setLaunchOnStartup(e.target.checked);
+      if(canBrowse)$("browse").onclick=async()=>{const picked=await session.chooseFolder();if(picked&&$("path"))$("path").value=picked};
       $("back").onclick=()=>session.back();$("cancel").onclick=closeWindow;$("install").onclick=()=>void session.start();
     }else if(stage==="progress"){
-      c.innerHTML='<h1>'+l.progressTitle+'</h1><p>'+l.wait+'</p><div id="pct" class="percent">—</div><div class="track" role="progressbar" aria-label="'+l.progressTitle+'" aria-valuemin="0" aria-valuemax="100" id="track"><div class="fill" id="fill"></div></div><p class="status" id="status"></p><p class="hint">'+l.canCancel+'</p><p id="error" class="alert" role="alert" hidden></p>';
+      c.innerHTML='<h1>'+l.progressTitle+'</h1><p>'+l.wait+'</p><div class="progressCard"><div id="pct" class="percent">—</div><div class="track" role="progressbar" aria-label="'+l.progressTitle+'" aria-valuemin="0" aria-valuemax="100" id="track"><div class="fill" id="fill"></div></div><p class="status" id="status"></p></div><p class="hint">'+l.canCancel+'</p><p id="error" class="alert" role="alert" hidden></p>';
       f.innerHTML=spacer+btn("cancel",l.cancel);$("cancel").onclick=()=>session.cancel();
     }else if(stage==="finish"){
       c.classList.add("success");

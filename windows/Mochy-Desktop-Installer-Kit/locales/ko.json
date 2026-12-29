@@ -3,6 +3,7 @@
   "installer": "설치 프로그램",
   "steps": [
     "언어",
+    "그래픽",
     "설치",
     "진행",
     "완료"
@@ -16,7 +17,9 @@
   "installTitle": "Mochy Desktop 설치",
   "ready": "PC에 Mochy를 설치할 준비가 되었습니다.",
   "location": "설치 위치",
+  "browse": "찾아보기",
   "shortcut": "바탕 화면에 바로 가기 만들기",
+  "startup": "Windows 시작 시 Mochy 자동 실행",
   "startMenu": "시작 메뉴에 Mochy가 표시됩니다.",
   "back": "뒤로",
   "install": "설치",
@@ -52,5 +55,16 @@
   "loading": "설치 프로그램 준비 중…",
   "notAvailable": "사용할 수 없음",
   "settingsSaveError": "언어를 저장할 수 없습니다.",
-  "rollbackFailed": "설치를 완전히 되돌리지 못했습니다. 지원팀에 문의하세요."
+  "rollbackFailed": "설치를 완전히 되돌리지 못했습니다. 지원팀에 문의하세요.",
+  "graphicsTitle": "그래픽 설정",
+  "graphicsIntro": "PC를 확인하고 알맞은 그래픽 모드를 선택했어요.",
+  "graphicsFallback": "잘 모르겠다면 균형 모드로 시작하세요.",
+  "recommended": "추천",
+  "autoTitle": "균형",
+  "autoHint": "PC에 맞춰 부드럽고 안정적으로 실행해요.",
+  "fullTitle": "고성능",
+  "fullHint": "부드러운 움직임과 시각 효과를 우선해요. 자원을 더 많이 사용해요.",
+  "lightTitle": "호환성",
+  "lightHint": "오래된 PC나 화면 표시 문제가 있을 때 좋아요.",
+  "graphicsLater": "나중에 설정에서 변경할 수 있어요."
 }

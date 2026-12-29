@@ -4,12 +4,15 @@ using Microsoft.Win32;
 using System.Runtime.InteropServices;
 
 static class Product {
+    public const string RunName="MochyDesktop";
 #if TEST
     public const string Key=@"Software\MochyKitTest\"+Build.TestId;
+    public const string RunKey=@"Software\MochyKitTest\Run\"+Build.TestId;
     public static string Root=Path.Combine(Path.GetTempPath(),Build.TestId);
     public static string Menu=Path.Combine(Root,"Start.lnk"), Desktop=Path.Combine(Root,"Desktop.lnk");
 #else
     public const string Key=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\MochyDesktop.Unified";
+    public const string RunKey=@"Software\Microsoft\Windows\CurrentVersion\Run";
     public static string Root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Programs","Mochy Desktop");
     public static string Menu=Link(Environment.SpecialFolder.Programs), Desktop=Link(Environment.SpecialFolder.DesktopDirectory);
     static string Link(Environment.SpecialFolder folder){
@@ -18,6 +21,12 @@ static class Product {
 #endif
     public static string Location(){
         using(var k=Registry.CurrentUser.OpenSubKey(Key))return k==null?null:k.GetValue("InstallLocation") as string;
+    }
+    public static string RunCommand(string app){return "\""+app+"\"";}
+    public static bool HasStartup(string app){
+        if(String.IsNullOrEmpty(app))return false;
+        using(var k=Registry.CurrentUser.OpenSubKey(RunKey))
+            return k!=null&&String.Equals(k.GetValue(RunName) as string,RunCommand(app),StringComparison.OrdinalIgnoreCase);
     }
     public static void Shortcut(string path,string target,bool create){
         dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));

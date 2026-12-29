@@ -31,10 +31,10 @@ test("modular UI can show five languages, navigate, finish and change demo app l
     assert.equal(el("language").value,"en");
     for(const code of ["pt-BR","fr","ko","es-419","en"]){
       el("language").onchange({target:{value:code}});assert.equal(el("language").value,code);
-      el("next").onclick();assert(el("content").innerHTML.includes('id="path"'));
-      el("back").onclick();
+      el("next").onclick();assert(el("content").innerHTML.includes("gpu-auto"));el("next").onclick();assert(el("content").innerHTML.includes('id="path"'));
+      el("back").onclick();el("back").onclick();
     }
-    el("language").onchange({target:{value:"ko"}});el("next").onclick();
+    el("language").onchange({target:{value:"ko"}});el("next").onclick();assert(el("content").innerHTML.includes("gpu-auto"));el("next").onclick();
     // Advance the demo adapter clock; do not wait for a real simulated installation.
     const originalNow=Date.now;let clock=0;Date.now=()=>{clock+=8000;return clock};
     try{el("install").onclick();await new Promise(resolve=>setTimeout(resolve,100));assert(el("footer").innerHTML.includes('id="open"'))}

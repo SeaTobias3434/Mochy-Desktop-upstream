@@ -16,16 +16,33 @@ function rig(){
   return {adapter,get current(){return current},get launches(){return launches},get starts(){return starts}};
 }
 async function ready(r=rig(),locale="en"){
-  const session=new InstallerSession(r.adapter);await session.initialize();session.setLocale(locale);session.continue();
+  const session=new InstallerSession(r.adapter);await session.initialize();session.setLocale(locale);session.continue();session.continue();
   return {session,r};
 }
+test("graphics recommendation, manual override and navigation survive installation handoff",async()=>{
+  for(const recommendation of ["auto","full","light",null,"unknown"]){
+    const r=rig();
+    r.adapter.getDefaults=async()=>({installDir:"test-path",recommendation});
+    const s=new InstallerSession(r.adapter);
+    await s.initialize();s.continue();
+    assert.equal(s.state.stage,"graphics");
+    assert.equal(s.state.graphics,["full","light"].includes(recommendation)?recommendation:"auto");
+    assert.equal(s.setGraphics("unknown"),false);
+    const mode=s.state.graphics==="full"?"light":"full";
+    assert(s.setGraphics(mode));s.continue();s.back();
+    assert.equal(s.state.graphics,mode);
+    s.continue();const pending=s.start();
+    assert.equal(r.current.req.graphics,mode);
+    r.current.resolve({status:"success"});await pending;
+  }
+});
 test("five complete locale dictionaries and JSON exports are synchronized",async()=>{
   assert.equal(DEFAULT_LOCALE,"en");assert.equal(SUPPORTED_LOCALES.length,5);
   const keys=Object.keys(MESSAGES.en).sort();
   for(const {code,name} of SUPPORTED_LOCALES){
     assert.equal(MESSAGES[code].name,name);
     assert.deepEqual(Object.keys(MESSAGES[code]).sort(),keys);
-    assert.equal(MESSAGES[code].steps.length,4);assert.equal(MESSAGES[code].statuses.length,4);
+    assert.equal(MESSAGES[code].steps.length,5);assert.equal(MESSAGES[code].statuses.length,4);
     assert.deepEqual(JSON.parse(await readFile(new URL("../locales/"+code+".json",import.meta.url),"utf8")),MESSAGES[code]);
   }
 });
@@ -50,10 +67,10 @@ test("unknown future setting is preserved rather than overwritten",async()=>{
 for(const {code} of SUPPORTED_LOCALES)test("installation flow and preference handoff: "+code,async()=>{
   const {session,r}=await ready(rig(),code);
   assert.equal(session.state.stage,"setup");assert.equal(session.state.locale,code);
-  session.setDesktopShortcut(false);session.setInstallDir("  chosen-path  ");
+  session.setDesktopShortcut(false);session.setLaunchOnStartup(true);session.setInstallDir("  chosen-path  ");
   assert.equal(await session.launch(),false);
   const p=session.start();assert.equal(session.state.stage,"progress");
-  assert.equal(r.current.req.locale,code);assert.equal(r.current.req.installDir,"chosen-path");assert.equal(r.current.req.desktopShortcut,false);
+  assert.equal(r.current.req.locale,code);assert.equal(r.current.req.installDir,"chosen-path");assert.equal(r.current.req.desktopShortcut,false);assert.equal(r.current.req.launchOnStartup,true);
   assert.equal(await session.start(),false);assert.equal(r.starts,1);
   r.current.onProgress({phase:"copy",percent:55,cancellable:true});assert.equal(session.state.percent,55);
   r.current.onProgress({phase:"copy",percent:30,cancellable:true});assert.equal(session.state.percent,55);
@@ -109,16 +126,33 @@ test("host adapter filters foreign operation progress and forwards cancellation"
   let listener,unsub=false,cancelled=null;const d=deferred();
   const bridge={getDefaults:async()=>({installDir:"path"}),startInstall:()=>d.promise,
     onProgress(f){listener=f;return()=>{unsub=true}},async cancelInstall(id){cancelled=id},async launchApp(){},async closeInstaller(){}};
-  const s=new InstallerSession(createHostAdapter(bridge));await s.initialize();s.continue();const p=s.start();
+  const s=new InstallerSession(createHostAdapter(bridge));await s.initialize();s.continue();s.continue();const p=s.start();
   listener({operationId:"other",percent:90,cancellable:true});assert.equal(s.state.percent,null);
   // Adapter captures operation ID through startInstall's request; use a separate rig below for exact ID.
   d.resolve({status:"cancelled",rolledBack:true});await p;assert.equal(unsub,true);assert.equal(cancelled,null);
   let sent;
-  const d2=deferred();bridge.startInstall=req=>{sent=req.operationId;return d2.promise};const s2=new InstallerSession(createHostAdapter(bridge));await s2.initialize();s2.continue();
+  const d2=deferred();bridge.startInstall=req=>{sent=req.operationId;return d2.promise};const s2=new InstallerSession(createHostAdapter(bridge));await s2.initialize();s2.continue();s2.continue();
   const p2=s2.start();listener({operationId:sent,percent:23,cancellable:true});assert.equal(s2.state.percent,23);s2.cancel();
   await Promise.resolve();await Promise.resolve();assert.equal(cancelled,sent);d2.resolve({status:"cancelled",rolledBack:true});await p2;
 });
 test("demo adapter never invokes native installation and can finish",async()=>{
-  const s=new InstallerSession(createDemoAdapter({duration:1}));await s.initialize();s.setLocale("ko");s.continue();
+  const s=new InstallerSession(createDemoAdapter({duration:1}));await s.initialize();s.setLocale("ko");s.continue();s.continue();
   await s.start();assert.equal(s.state.stage,"finish");assert.equal(s.state.result.localeApplied,"ko");
+});
+test("folder picker updates installDir and defaults propagate version and launchOnStartup",async()=>{
+  let pickedFor=null;
+  const bridge={
+    getDefaults:async()=>({installDir:"C:\\Apps\\Mochy",desktopShortcut:true,launchOnStartup:true,version:"1.2.3"}),
+    chooseFolder:async current=>{pickedFor=current;return "D:\\Music\\Mochy"},
+    startInstall:async()=>({status:"cancelled",rolledBack:true}),
+    onProgress:()=>()=>{},cancelInstall:async()=>{},launchApp:async()=>{},closeInstaller:async()=>{}
+  };
+  const s=new InstallerSession(createHostAdapter(bridge));
+  await s.initialize();
+  assert.equal(s.state.version,"1.2.3");
+  assert.equal(s.state.launchOnStartup,true);
+  s.continue();s.continue();
+  assert.equal(await s.chooseFolder(),"D:\\Music\\Mochy");
+  assert.equal(pickedFor,"C:\\Apps\\Mochy");
+  assert.equal(s.state.installDir,"D:\\Music\\Mochy");
 });

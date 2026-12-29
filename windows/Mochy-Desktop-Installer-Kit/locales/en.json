@@ -3,6 +3,7 @@
   "installer": "Installer",
   "steps": [
     "Language",
+    "Graphics",
     "Installation",
     "Progress",
     "Finish"
@@ -16,7 +17,9 @@
   "installTitle": "Install Mochy Desktop",
   "ready": "Everything is ready to install Mochy on your PC.",
   "location": "Installation location",
+  "browse": "Browse",
   "shortcut": "Create a desktop shortcut",
+  "startup": "Launch Mochy when Windows starts",
   "startMenu": "Mochy will appear in the Start menu.",
   "back": "Back",
   "install": "Install",
@@ -52,5 +55,16 @@
   "loading": "Preparing the installer…",
   "notAvailable": "Not available",
   "settingsSaveError": "The language could not be saved.",
-  "rollbackFailed": "The installation could not be fully rolled back. Please contact support."
+  "rollbackFailed": "The installation could not be fully rolled back. Please contact support.",
+  "graphicsTitle": "Graphics settings",
+  "graphicsIntro": "We checked your PC and selected a graphics mode for you.",
+  "graphicsFallback": "If you’re unsure, start with Balanced.",
+  "recommended": "Recommended",
+  "autoTitle": "Balanced",
+  "autoHint": "Keeps Mochy smooth and stable on your PC.",
+  "fullTitle": "High performance",
+  "fullHint": "Prioritizes smooth motion and visual effects. Uses more resources.",
+  "lightTitle": "Compatibility",
+  "lightHint": "Best for older PCs or when graphics don’t display correctly.",
+  "graphicsLater": "You can change this later in Settings."
 }
