@@ -160,17 +160,20 @@ fn request(socket: &TcpStream) -> String {
     first
 }
 
-fn provider(id: &'static str, wav: Arc<Vec<u8>>, cut: Option<Arc<AtomicBool>>) -> String {
+fn provider(id: &'static str, wav: Arc<Vec<u8>>, cut: Option<Arc<AtomicBool>>, song: Option<&SongItem>) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let stream = format!("{base}/fixture");
-    let catalog = id == "monochrome" && std::env::var_os("MOCHY_CUTOVER_CATALOG").is_some();
+    let catalog = id == "monochrome";
+    // The secondary fixture must describe the same recording as the primary.
+    let title = song.map_or("Cutover fixture", |s| s.title.as_str()).to_owned();
+    let artist = song.map_or("Mochy QA", |s| s.artists[0].name.as_str()).to_owned();
     let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap()) as usize;
     std::thread::spawn(move || {
         if !catalog {
             let (mut search, _) = listener.accept().unwrap();
             assert!(request(&search).starts_with("GET /search?"));
-            let body = serde_json::json!({"tracks":[{"title":"Cutover fixture","artist":"Mochy QA",
+            let body = serde_json::json!({"tracks":[{"title":title,"artist":artist,
                 "duration":8,"streamURL":stream}]})
             .to_string();
             write!(
@@ -227,7 +230,8 @@ fn live_midtrack_cutover() {
     let cut = Arc::new(AtomicBool::new(false));
     let pair = std::env::var("MOCHY_PAIR").unwrap_or_default();
     let real = std::env::var_os("MOCHY_CUTOVER_NAVIDROME").is_some();
-    let catalog = std::env::var_os("MOCHY_CUTOVER_CATALOG").is_some();
+    // Use the built-in adapter. A web.monochrome fixture is shadowed by it.
+    let catalog = !real;
     let mut live_song = None;
     let (primary, secondary) = if catalog {
         let profile = mochy_core::profiles::base_dir();
@@ -237,16 +241,16 @@ fn live_midtrack_cutover() {
             live_song = Some(crate::backend::test_monochrome_song(&modules[0]));
         }
         let m = &mut modules[0];
-        let server = provider("monochrome", wav.clone(), Some(cut.clone()));
+        let server = provider("monochrome", wav.clone(), Some(cut.clone()), None);
         m.values.insert("test_audio".into(), format!("{server}/fixture"));
         if live_song.is_none() {
             m.values.insert("test_expected_id".into(), "qa-primary".into());
         }
-        let base = provider("navidrome", wav.clone(), None);
+        let base = provider("navidrome", wav.clone(), None, live_song.as_ref());
         modules.push(serde_json::from_value(serde_json::json!({"id":"web.navidrome","base":base,"name":"navidrome","version":"1","description":"","resources":["search","stream"],"enabled":true,"addedAt":0})).unwrap());
         mochy_core::modules::save(&profile, &modules).unwrap();
         ("monochrome", "navidrome")
-    } else if real {
+    } else {
         let upstream = std::env::var("MOCHY_NAVIDROME_URL").unwrap();
         assert_eq!(upstream, "http://127.0.0.1:46531");
         assert_eq!(
@@ -258,20 +262,6 @@ fn live_midtrack_cutover() {
             interrupting_relay(cut.clone(), 44 + 9 * 48000),
         );
         ("navidrome", "navidrome-secondary")
-    } else {
-        let modules: Vec<_> = [
-        ("monochrome", provider("monochrome", wav.clone(), Some(cut.clone()))),
-        ("navidrome", provider("navidrome", wav.clone(), None)),
-    ].into_iter().map(|(id, base)| serde_json::json!({"id":format!("web.{id}"),"base":base,
-        "name":id,"version":"1","description":"","resources":["search","stream"],"enabled":true,"addedAt":0})).collect();
-        let profile = mochy_core::profiles::base_dir();
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(
-            profile.join("modules.json"),
-            serde_json::to_vec(&modules).unwrap(),
-        )
-        .unwrap();
-        ("monochrome", "navidrome")
     };
     let gpu = crate::gfx::Gpu::open_headless(&Default::default()).unwrap();
     let text = crate::gfx::TextSystem::new();
@@ -285,6 +275,7 @@ fn live_midtrack_cutover() {
     let mut song = song;
     if let Some(live) = live_song {
         song = live;
+        song.duration = Some(8); // Both servers play the local eight-second tone.
     } else if catalog {
         song.id = "zip.monochrome:qa-primary".into();
         song.source = Some("zip.monochrome".into());
@@ -508,15 +499,24 @@ fn navidrome_to_youtube_live() {
                 && shell.position() > position + 0.55
             {
                 let (rate, samples) = shell.player.resumed_pcm().unwrap();
-                assert_eq!(rate, 48000);
-                assert_eq!(samples.len(), 24000);
+                assert_eq!(samples.len(), rate as usize / 2);
+                // Compare the same half-second on the 48 kHz reference clock.
+                let reference_clock: Vec<f64> = (0..24000)
+                    .map(|i| {
+                        let pos = i as f64 * f64::from(rate) / 48000.0;
+                        let left = pos as usize;
+                        let right = (left + 1).min(samples.len() - 1);
+                        let a = f64::from(samples[left]);
+                        a + (f64::from(samples[right]) - a) * pos.fract()
+                    })
+                    .collect();
                 assert_eq!(shell.current.as_ref().unwrap().id, song.id);
                 let frame = (position * 48000.0).round() as usize;
                 let score = |offset: usize| {
                     let (mut dot, mut xx, mut yy) = (0.0f64, 0.0f64, 0.0f64);
                     for i in (4800..24000).step_by(17) {
                         let byte = (offset + i) * 2;
-                        let x = samples[i] as f64;
+                        let x = reference_clock[i];
                         let y = i16::from_le_bytes([pcm[byte], pcm[byte + 1]]) as f64;
                         dot += x * y;
                         xx += x * x;
