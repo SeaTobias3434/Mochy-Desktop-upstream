@@ -180,8 +180,7 @@ pub(super) fn control<'a>(shell: &mut Shell, ui: &mut Ui, animate: bool) -> El<'
 }
 
 // the same volume as a flat bar on the device output page, the level goes right under the pointer
-pub(super) fn bar<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
-    let me = id("po-volume");
+pub(super) fn bar<'a>(shell: &mut Shell, ui: &mut Ui, me: crate::ui::Id) -> El<'a> {
     let now = ui.time();
     if ui.dragging(me) {
         let spot = ui.rect(me).zip(ui.input.pointer).map(|(r, (x, _))| ((x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0));

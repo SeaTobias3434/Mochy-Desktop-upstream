@@ -523,6 +523,10 @@ fn build_about_source<'a>(ui: &mut Ui, about: &SongAbout, selected: AboutSource)
     (vec![head(ui, "About from"), list], 20.0 + 40.0 + 8.0 + 4.0 * 64.0)
 }
 
+fn provider_label(id: &str) -> &str {
+    if id.eq_ignore_ascii_case("monochrome") { "Monochrome" } else { id }
+}
+
 fn build_stream<'a>(
     ui: &mut Ui,
     covers: &mut Covers<'_>,
@@ -531,11 +535,10 @@ fn build_stream<'a>(
     stats: Option<&AudioStats>,
     normalize: bool,
 ) -> (Vec<El<'a>>, f32) {
-    let provider_name = meta.map(|m| m.provider.as_str()).unwrap_or("YouTube Music");
-    let codec = meta
-        .map(|m| m.codec.clone())
-        .filter(|c| !c.is_empty())
-        .or_else(|| stats.and_then(|s| s.decoded.codec.clone()))
+    let provider_name = meta.map(|m| provider_label(&m.provider)).unwrap_or("YouTube Music");
+    let codec = stats
+        .and_then(|s| s.decoded.codec.clone())
+        .or_else(|| meta.map(|m| m.codec.clone()).filter(|c| !c.is_empty()))
         .unwrap_or_else(|| "AAC".into());
     let src_rate = stats
         .and_then(|s| s.decoded.sample_rate)
@@ -563,7 +566,13 @@ fn build_stream<'a>(
         .radius(16.0)
         .bg(TILE)
         .align_center()
-        .child(row().size(42.0, 42.0).radius(12.0).center().no_shrink().bg(prov_mark.1).child(text(prov_mark.0, bold(15.0, prov_mark.2))))
+        .child(if provider_name == "Monochrome" {
+            let img = covers.get(crate::images::MONOCHROME_LOGO, 51.0, 51.0);
+            row().size(42.0, 42.0).radius(12.0).bg(Color::BLACK).no_shrink()
+                .child_opt(img.map(|id| image(id).size(42.0, 42.0).radius(12.0)))
+        } else {
+            row().size(42.0, 42.0).radius(12.0).center().no_shrink().bg(prov_mark.1).child(text(prov_mark.0, bold(15.0, prov_mark.2)))
+        })
         .child(
             col()
                 .grow(1.0)
@@ -580,7 +589,7 @@ fn build_stream<'a>(
 
 // a steered phone's stream info, the cards it worked out itself shown as they came
 fn build_remote_stream<'a>(ui: &mut Ui, covers: &mut Covers<'_>, song: &SongItem, phone: &str, stream: &serde_json::Value) -> (Vec<El<'a>>, f32) {
-    let provider = stream.get("provider").and_then(|v| v.as_str()).unwrap_or("its own player");
+    let provider = provider_label(stream.get("provider").and_then(|v| v.as_str()).unwrap_or("its own player"));
     let from = crate::i18n::tr((format!("Playing on {phone} from {provider}")).into()).into_owned();
     let cards = stream
         .get("cards")
@@ -651,15 +660,14 @@ pub(super) fn stream_wire(shell: &Shell) -> Option<serde_json::Value> {
         .into_iter()
         .map(|(title, lines)| json!({ "title": title, "lines": lines.into_iter().map(|(label, value)| json!([label, value])).collect::<Vec<_>>() }))
         .collect();
-    Some(json!({ "songId": song.id, "provider": meta.provider, "from": meta.device, "cards": cards }))
+    Some(json!({ "songId": song.id, "provider": provider_label(&meta.provider), "from": meta.device, "cards": cards }))
 }
 
 fn build_stat_cards(song: &SongItem, meta: Option<&StreamMeta>, stats: Option<&AudioStats>, normalize: bool) -> Vec<(String, Vec<(&'static str, String)>)> {
     let mut out = Vec::new();
-    let codec = meta
-        .map(|m| m.codec.clone())
-        .filter(|c| !c.is_empty())
-        .or_else(|| stats.and_then(|s| s.decoded.codec.clone()))
+    let codec = stats
+        .and_then(|s| s.decoded.codec.clone())
+        .or_else(|| meta.map(|m| m.codec.clone()).filter(|c| !c.is_empty()))
         .unwrap_or_else(|| "Format".into());
     let fmt_title = format_title(&codec);
 
@@ -722,7 +730,9 @@ fn build_stat_cards(song: &SongItem, meta: Option<&StreamMeta>, stats: Option<&A
         if let Some(bands) = st.eq_bands {
             chain.push(crate::i18n::tr((format!("Equalizer ({bands} bands)")).into()).into_owned());
         }
-        if st.crossfade_secs > 0.05 {
+        if st.crossmix {
+            chain.push("CrossMix".into());
+        } else if st.crossfade_secs > 0.05 {
             chain.push(crate::i18n::tr((format!("Crossfade ({:.0}s)", st.crossfade_secs)).into()).into_owned());
         }
         let dsp = vec![

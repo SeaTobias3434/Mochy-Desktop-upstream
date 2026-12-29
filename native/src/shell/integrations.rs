@@ -153,8 +153,8 @@ pub(crate) fn activity(settings: &AppSettings, song: &SongItem, position: f64, d
     };
     let mut buttons = Vec::new();
     if pref_bool(settings, &["integrations", "discord", "buttons"], true) {
-        buttons.push(("Listen on YouTube Music".to_string(), format!("https://music.youtube.com/watch?v={}", song.id)));
-        buttons.push(("Get Mochy".to_string(), GITHUB_URL.to_string()));
+        buttons.push((crate::i18n::tr_str("Listen on YouTube Music").to_owned(), format!("https://music.youtube.com/watch?v={}", song.id)));
+        buttons.push((crate::i18n::tr_str("Get Mochy").to_owned(), GITHUB_URL.to_string()));
     }
     let cover = song.thumbnail.trim();
     Activity {

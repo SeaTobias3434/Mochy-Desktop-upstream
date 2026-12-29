@@ -49,6 +49,22 @@ pub struct Coeffs {
 }
 
 impl Coeffs {
+    pub(super) fn cut(freq: f32, rate: f32, q: f32, high_pass: bool) -> Self {
+        let freq = f64::from(freq.clamp(10.0, rate * 0.49));
+        let (sin, cos) = (2.0 * PI * freq / f64::from(rate)).sin_cos();
+        let alpha = sin / (2.0 * f64::from(q));
+        let a0 = 1.0 + alpha;
+        let b0 = if high_pass { (1.0 + cos) / 2.0 } else { (1.0 - cos) / 2.0 };
+        let b0 = (b0 / a0) as f32;
+        Self {
+            b0,
+            b1: if high_pass { -2.0 * b0 } else { 2.0 * b0 },
+            b2: b0,
+            a1: (-2.0 * cos / a0) as f32,
+            a2: ((1.0 - alpha) / a0) as f32,
+        }
+    }
+
     pub fn design(band: &Band, rate: f32) -> Option<Self> {
         let gain = band.gain_db.clamp(-24.0, 24.0) as f64;
         if !band.enabled || gain.abs() < 0.01 {
@@ -110,9 +126,18 @@ pub fn curve_db(settings: &EqSettings, freq: f32, rate: f32) -> f32 {
 
 // transposed direct form ii state for one channel of one filter
 #[derive(Clone, Copy, Default)]
-struct State {
+pub(super) struct State {
     z1: f32,
     z2: f32,
+}
+
+impl State {
+    pub(super) fn process(&mut self, c: Coeffs, x: f32) -> f32 {
+        let y = c.b0 * x + self.z1;
+        self.z1 = c.b1 * x - c.a1 * y + self.z2;
+        self.z2 = c.b2 * x - c.a2 * y;
+        y
+    }
 }
 
 // the ui writes settings, and the speaker's callback notices the new version and rebuilds its filters
@@ -188,11 +213,7 @@ impl Equalizer {
             for (ch, sample) in frame.iter_mut().enumerate() {
                 let mut x = *sample;
                 for (i, c) in self.filters.iter().enumerate() {
-                    let s = &mut self.states[i * channels + ch];
-                    let y = c.b0 * x + s.z1;
-                    s.z1 = c.b1 * x - c.a1 * y + s.z2;
-                    s.z2 = c.b2 * x - c.a2 * y;
-                    x = y;
+                    x = self.states[i * channels + ch].process(*c, x);
                 }
                 *sample = (x * self.preamp_now).clamp(-1.0, 1.0);
             }

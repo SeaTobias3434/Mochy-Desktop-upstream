@@ -1,11 +1,19 @@
 // playback, the song downloads into memory, a decoder thread turns it into samples and the speaker plays them from a ring
 
+mod crossmix;
+mod crossmix_style;
+mod crossmix_fx;
+mod stretch;
 mod decode;
+#[cfg(test)]
+pub(crate) use decode::reference_pcm;
+mod effects;
 pub mod eq;
 mod output;
 pub mod stream;
 
 pub use output::{devices as output_devices, OutputChoice};
+pub(crate) use effects::{EightDSettings, EIGHT_D_DEFAULT_DEPTH, EIGHT_D_DEFAULT_SPEED, EIGHT_D_MAX_SPEED, EIGHT_D_MIN_SPEED};
 
 use decode::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -13,6 +21,11 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use stream::StreamBuffer;
+
+pub(crate) type VocalLines = Arc<[(f64, f64)]>;
+pub(crate) use crossmix_style::Style as CrossmixStyle;
+pub(crate) use crossmix::AUTO_ANALYSIS_LEAD_SECONDS;
+pub(crate) use crossmix::Options as CrossmixOptions;
 
 pub(crate) fn verify_download(path: std::path::PathBuf) -> Result<(), String> {
     let buffer = StreamBuffer::from_file(path).ok_or("Couldn't open the downloaded audio.")?;
@@ -66,6 +79,7 @@ pub struct AudioStats {
     pub volume: f32,
     pub eq_bands: Option<usize>,
     pub crossfade_secs: f32,
+    pub crossmix: bool,
 }
 
 // what the decoder, the speaker and the ui share, all without locks except the rare error
@@ -80,6 +94,8 @@ pub(crate) struct Shared {
     pub played: AtomicU64,
     pub load_generation: AtomicU64,
     pub loaded_generation: AtomicU64,
+    #[cfg(test)]
+    resumed_pcm: Mutex<Option<(u32, Vec<f32>)>>,
     // where in the song that counting started, in milliseconds
     pub base_ms: AtomicU64,
     // set by the decoder after a seek or a new song, and the speaker drops everything queued and clears it
@@ -88,8 +104,17 @@ pub(crate) struct Shared {
     pub ended: AtomicBool,
     // the output frame where the next song begins (none is the u64 max) and the speaker's word that it got there
     pub switch_at: AtomicU64,
+    pub switch_base_ms: AtomicU64,
+    pub switch_tempo: AtomicU64,
+    pub active_tempo: AtomicU64,
     pub switched: AtomicBool,
-    pub crossfade_ms: AtomicU32,
+    pub transition: AtomicU32,
+    crossmix_style: AtomicU32,
+    crossmix_options: AtomicU32,
+    pub keep_gapless_albums: AtomicBool,
+    pub mono: AtomicBool,
+    pub reverb_mix: AtomicU32,
+    pub eight_d: AtomicU64,
     // the sound output went away (unplugged, switched off), so the player opens it again
     pub lost: AtomicBool,
     // counts the speaker's calls for sound, a count that stops moving means the system quietly stopped playing us
@@ -110,13 +135,24 @@ impl Default for Shared {
             played: AtomicU64::new(0),
             load_generation: AtomicU64::new(0),
             loaded_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            resumed_pcm: Mutex::new(None),
             base_ms: AtomicU64::new(0),
             flush: AtomicBool::new(false),
             decoded_all: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             switch_at: AtomicU64::new(u64::MAX),
+            switch_base_ms: AtomicU64::new(0),
+            switch_tempo: AtomicU64::new(0),
+            active_tempo: AtomicU64::new(0),
             switched: AtomicBool::new(false),
-            crossfade_ms: AtomicU32::new(0),
+            transition: AtomicU32::new(0),
+            crossmix_style: AtomicU32::new(0),
+            crossmix_options: AtomicU32::new(CrossmixOptions::default().pack()),
+            keep_gapless_albums: AtomicBool::new(false),
+            mono: AtomicBool::new(false),
+            reverb_mix: AtomicU32::new(0.0f32.to_bits()),
+            eight_d: AtomicU64::new(EightDSettings { speed_hz: EIGHT_D_DEFAULT_SPEED, depth: 0.0 }.packed()),
             lost: AtomicBool::new(false),
             beats: AtomicU64::new(0),
             error: Mutex::new(None),
@@ -140,6 +176,13 @@ struct Song {
     source: Arc<StreamBuffer>,
     duration: f64,
     gain: f32,
+    vocals: VocalLines,
+}
+
+#[derive(Clone)]
+struct QueuedSong {
+    song: Song,
+    same_album: bool,
 }
 
 pub struct Player {
@@ -147,7 +190,7 @@ pub struct Player {
     commands: Option<Sender<Command>>,
     output: Option<output::Output>,
     current: Option<Song>,
-    queued: Option<Song>,
+    queued: Option<QueuedSong>,
     volume: f32,
     transfer_muted: bool,
     eq: eq::EqSettings,
@@ -227,14 +270,14 @@ impl Player {
 
     pub fn load_at(&mut self, source: Arc<StreamBuffer>, duration: f64, loudness_db: Option<f64>, position: f64) {
         let position = if duration > 0.0 { position.clamp(0.0, (duration - 0.05).max(0.0)) } else { position.max(0.0) };
-        self.start(Song { source, duration, gain: evening(loudness_db) }, position);
+        self.start(Song { source, duration, gain: evening(loudness_db), vocals: VocalLines::default() }, position);
     }
 
     // starts the song that was queued to follow right now from its top, false when there wasn't one
     pub fn play_queued(&mut self) -> bool {
         match self.queued.take() {
-            Some(song) => {
-                self.start(song, 0.0);
+            Some(next) => {
+                self.start(next.song, 0.0);
                 true
             }
             None => false,
@@ -268,15 +311,29 @@ impl Player {
     }
 
     // the song that follows, faded into (or joined with no gap) when this one ends
-    pub fn queue_next(&mut self, source: Arc<StreamBuffer>, duration: f64, loudness_db: Option<f64>) {
-        let song = Song { source, duration, gain: evening(loudness_db) };
-        self.send(Command::Queue { buffer: song.source.clone(), gain: song.gain, duration });
-        self.queued = Some(song);
+    pub fn queue_next(&mut self, source: Arc<StreamBuffer>, duration: f64, loudness_db: Option<f64>, same_album: bool) {
+        let song = Song { source, duration, gain: evening(loudness_db), vocals: VocalLines::default() };
+        let next = QueuedSong { song, same_album };
+        self.send(Command::Queue(next.clone()));
+        self.queued = Some(next);
     }
 
     pub fn unqueue(&mut self) {
         if self.queued.take().is_some() {
             self.send(Command::Unqueue);
+        }
+    }
+
+    pub(crate) fn set_vocal_lines(&mut self, queued: bool, vocals: VocalLines) {
+        let song = if queued {
+            self.queued.as_mut().map(|next| &mut next.song)
+        } else {
+            self.current.as_mut()
+        };
+        if let Some(song) = song.filter(|song| song.vocals != vocals) {
+            song.vocals = vocals.clone();
+            let source = song.source.clone();
+            self.send(Command::Vocals { source, vocals });
         }
     }
 
@@ -286,7 +343,7 @@ impl Player {
             return false;
         }
         if let Some(next) = self.queued.take() {
-            self.current = Some(next);
+            self.current = Some(next.song);
         }
         true
     }
@@ -299,7 +356,7 @@ impl Player {
 
     // drops the playing and queued songs and stops their downloads, so the decoder is never left waiting on a song nobody wants
     fn let_go(&mut self, keep: Option<&Arc<StreamBuffer>>) {
-        for song in [self.current.take(), self.queued.take()].into_iter().flatten() {
+        for song in [self.current.take(), self.queued.take().map(|next| next.song)].into_iter().flatten() {
             if keep.is_none_or(|k| !Arc::ptr_eq(k, &song.source)) {
                 song.source.abandon();
             }
@@ -326,7 +383,7 @@ impl Player {
         self.request_seek(seconds, None);
     }
 
-    pub fn seek_for_handoff(&mut self, seconds: f64) -> mpsc::Receiver<bool> {
+    pub fn seek_confirmed(&mut self, seconds: f64) -> mpsc::Receiver<bool> {
         let (result, receiver) = mpsc::channel();
         self.request_seek(seconds, Some(result));
         receiver
@@ -347,12 +404,33 @@ impl Player {
         self.shared.eq.set(settings);
     }
 
-    pub fn set_crossfade(&self, seconds: f32) {
-        self.shared.crossfade_ms.store((seconds.clamp(0.0, 12.0) * 1000.0) as u32, Ordering::Release);
+    pub fn set_transition(&self, seconds: f32, crossmix: bool) {
+        let max = if crossmix { AUTO_ANALYSIS_LEAD_SECONDS } else { 20.0 };
+        let millis = (seconds.clamp(0.0, max) * 1000.0) as u32;
+        self.shared.transition.store(millis | if crossmix && millis > 0 { CROSSMIX_FLAG } else { 0 }, Ordering::Release);
+    }
+
+    pub(crate) fn set_crossmix_style(&self, style: Option<CrossmixStyle>) {
+        let index = style.and_then(|style| CrossmixStyle::ALL.iter().position(|&choice| choice == style));
+        self.shared.crossmix_style.store(index.map_or(0, |index| index as u32 + 1), Ordering::Release);
+    }
+
+    pub(crate) fn set_crossmix_options(&self, options: CrossmixOptions) {
+        self.shared.crossmix_options.store(options.pack(), Ordering::Release);
+    }
+
+    pub fn set_keep_gapless_albums(&self, on: bool) {
+        self.shared.keep_gapless_albums.store(on, Ordering::Release);
+    }
+
+    pub fn set_audio_effects(&self, mono: bool, reverb_mix: f32, eight_d: EightDSettings) {
+        self.shared.mono.store(mono, Ordering::Relaxed);
+        self.shared.reverb_mix.store(reverb_mix.clamp(0.0, 0.6).to_bits(), Ordering::Relaxed);
+        self.shared.eight_d.store(eight_d.packed(), Ordering::Relaxed);
     }
 
     pub fn crossfade(&self) -> f32 {
-        self.shared.crossfade_ms.load(Ordering::Acquire) as f32 / 1000.0
+        self.shared.transition().0 as f32
     }
 
     pub fn volume(&self) -> f32 {
@@ -383,13 +461,24 @@ impl Player {
         }
         let rate = self.output.as_ref().map_or(48_000, |o| o.rate) as f64;
         let base = self.shared.base_ms.load(Ordering::Acquire) as f64 / 1000.0;
-        let position = base + self.shared.played.load(Ordering::Acquire) as f64 / rate;
+        let played = self.shared.played.load(Ordering::Acquire);
+        let tempo = self.shared.active_tempo.load(Ordering::Acquire);
+        let overlap = tempo >> 32;
+        let release = (played.saturating_sub(overlap) as f64 / rate).min(1.0);
+        let shift = (played.min(overlap) as f64 + rate * (release - release * release / 2.0))
+            * f64::from(tempo as u32) / 1_000_000.0;
+        let position = base + (played as f64 + shift) / rate;
         let duration = self.duration();
         if duration > 0.0 { position.min(duration) } else { position }
     }
 
     pub fn duration(&self) -> f64 {
         self.current.as_ref().map_or(0.0, |s| s.duration)
+    }
+
+    pub(crate) fn incomplete_stream(&self) -> Option<&Arc<StreamBuffer>> {
+        let buffer = &self.current.as_ref()?.source;
+        (!buffer.is_complete()).then_some(buffer)
     }
 
     pub fn has_song(&self) -> bool {
@@ -418,12 +507,23 @@ impl Player {
             volume: self.volume,
             eq_bands: self.eq.enabled.then_some(self.eq.bands.len()),
             crossfade_secs: self.crossfade(),
+            crossmix: self.shared.transition().1,
         })
     }
 
     // a song is loaded and asked to play, but nothing has reached the speaker yet
     pub fn buffering(&self) -> bool {
         self.current.is_some() && !self.paused() && !self.has_played_samples() && self.error().is_none()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_resumed_pcm(&self) {
+        *self.shared.resumed_pcm.lock().unwrap() = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resumed_pcm(&self) -> Option<(u32, Vec<f32>)> {
+        self.shared.resumed_pcm.lock().unwrap().clone()
     }
 
     pub fn has_played_samples(&self) -> bool {
@@ -510,7 +610,7 @@ impl Player {
             self.send_load(&song, at);
         }
         if let Some(next) = self.queued.clone() {
-            self.send(Command::Queue { buffer: next.source, gain: next.gain, duration: next.duration });
+            self.send(Command::Queue(next));
         }
         true
     }
@@ -522,6 +622,12 @@ impl Player {
             self.heard = (beats, Instant::now());
             return false;
         }
+        // A suspended PulseAudio sink can take two seconds to wake. Explicit
+        // disconnection errors still trigger immediate recovery in keep_output_alive.
+        #[cfg(all(target_os = "linux", target_endian = "little"))]
+        if self.output.as_ref().is_some_and(|o| o.uses_pulse()) {
+            return self.heard.1.elapsed() >= Duration::from_secs(3);
+        }
         self.heard.1.elapsed() >= SPEAKER_SILENT
     }
 
@@ -530,7 +636,14 @@ impl Player {
         let fresh = Arc::new(Shared::default());
         fresh.paused.store(self.paused(), Ordering::Release);
         fresh.gain.store(self.effective_volume().to_bits(), Ordering::Release);
-        fresh.crossfade_ms.store(self.shared.crossfade_ms.load(Ordering::Acquire), Ordering::Release);
+        fresh.transition.store(self.shared.transition.load(Ordering::Acquire), Ordering::Release);
+        fresh.crossmix_style.store(self.shared.crossmix_style.load(Ordering::Acquire), Ordering::Release);
+        fresh.crossmix_options.store(self.shared.crossmix_options.load(Ordering::Acquire), Ordering::Release);
+        fresh.keep_gapless_albums.store(self.shared.keep_gapless_albums.load(Ordering::Acquire), Ordering::Release);
+        fresh.playback_rate.store(self.playback_rate().to_bits(), Ordering::Relaxed);
+        fresh.mono.store(self.shared.mono.load(Ordering::Relaxed), Ordering::Relaxed);
+        fresh.reverb_mix.store(self.shared.reverb_mix.load(Ordering::Relaxed), Ordering::Relaxed);
+        fresh.eight_d.store(self.shared.eight_d.load(Ordering::Relaxed), Ordering::Relaxed);
         fresh.eq.set(self.eq.clone());
         fresh
     }
@@ -544,7 +657,7 @@ impl Player {
     fn send_load(&self, song: &Song, position: f64) {
         let position = if song.duration > 0.0 { position.min((song.duration - 0.05).max(0.0)) } else { position };
         let generation = self.shared.load_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.send(Command::Load { buffer: song.source.clone(), gain: song.gain, duration: song.duration, position, generation });
+        self.send(Command::Load { song: song.clone(), position, generation });
     }
 
     // the speaker and the decoder thread start with the first song, not with the app
@@ -572,6 +685,20 @@ impl Player {
         self.device_checked = Instant::now();
         self.heard = (self.shared.beats.load(Ordering::Relaxed), Instant::now());
         Ok(())
+    }
+}
+
+const CROSSMIX_FLAG: u32 = 1 << 31;
+
+impl Shared {
+    fn crossmix_style(&self) -> Option<CrossmixStyle> {
+        self.crossmix_style.load(Ordering::Acquire).checked_sub(1)
+            .and_then(|index| CrossmixStyle::ALL.get(index as usize).copied())
+    }
+
+    fn transition(&self) -> (f64, bool) {
+        let mode = self.transition.load(Ordering::Acquire);
+        (f64::from(mode & !CROSSMIX_FLAG) / 1000.0, mode & CROSSMIX_FLAG != 0)
     }
 }
 

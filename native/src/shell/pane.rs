@@ -141,6 +141,7 @@ fn pane_lyrics(shell: &Shell) -> lyrics::LyricsLook {
         high_bloom: high_bloom_enabled(&shell.settings),
         romanize: romanize_enabled(&shell.settings),
         animations: animations_enabled(&shell.settings),
+        playing: shell.playing(),
         bloom_shader: shell.lyrics_bloom.clone(),
         edge_fade: false,
     }

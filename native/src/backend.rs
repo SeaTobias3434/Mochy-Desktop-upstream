@@ -64,6 +64,28 @@ pub struct StreamMeta {
     pub device: Option<String>,
 }
 
+mod navidrome;
+mod catalogs;
+#[cfg(test)]
+pub(crate) fn test_profile_providers(dir: &Path) -> Vec<Module> { catalogs::load_profile(dir) }
+#[cfg(test)]
+pub(crate) fn test_monochrome_song(module: &Module) -> SongItem {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        catalogs::search(&reqwest::Client::new(), module, "Tum Hi Ho").await.unwrap()
+            .into_iter().find(|s| s.title == "Tum Hi Ho" && s.artists[0].name == "Mithoon").unwrap()
+    })
+}
+pub(crate) fn can_prepare_backup(song: &SongItem) -> bool {
+    song.source.is_none() || song.source.as_deref() == Some("zip.monochrome")
+}
+
+const MODULE_ROUTES: &[&str] = &["monochrome", "navidrome", "navidrome-secondary", "applemusic"];
+
+pub(crate) fn following_route(provider: &str) -> Option<usize> {
+    if provider == "YouTube Music" { return Some(MODULE_ROUTES.len() + 1); }
+    MODULE_ROUTES.iter().position(|id| *id == provider).map(|index| index + 1)
+}
+
 // a song ready to play, with its bytes arriving in the background and what youtube says about it
 pub struct Playable {
     pub buffer: Arc<StreamBuffer>,
@@ -101,9 +123,9 @@ pub struct StorageStats {
 pub enum Reply {
     // the queue, song and second left playing last time, sent once at startup
     Session(Option<PlayerSession>),
-    Home(Result<HomePage, String>),
+    Home(crate::i18n::Language, Result<HomePage, String>),
     // one kind of home's recommendation rows, sent as soon as it's ready rather than waiting on the slowest
-    Recommended(RowKind, Vec<FeedSection>),
+    Recommended(crate::i18n::Language, RowKind, Vec<FeedSection>),
     // a picture picked for the playlist sheet's cover
     PickedPicture(PathBuf),
     // live shows and music videos off the pages of the artists played most
@@ -118,7 +140,7 @@ pub enum Reply {
     LyricsScan { song_id: String, found: Vec<(LyricsProvider, i32)> },
     Canvas { song_id: String, clip: Option<PathBuf> },
     CollectionCanvas { key: String, clip: Option<PathBuf> },
-    Stream { song_id: String, handoff: Option<String>, result: Result<Playable, String> },
+    Stream { request_id: u64, song_id: String, handoff: Option<String>, result: Result<Playable, String> },
     Next { song_id: String, result: Result<NextResult, String> },
     // more songs for autoplay, carrying on the radio that seed started
     More { seed: String, result: Result<NextResult, String> },
@@ -132,9 +154,8 @@ pub enum Reply {
     Search { query: String, filter: Option<String>, result: Result<SearchOutcome, String> },
     SearchMore { query: String, filter: String, result: Result<(Vec<YTItem>, Option<String>), String> },
     SearchSuggestions { query: String, suggestions: SearchSuggestions },
-    Moods(Result<Vec<MoodSection>, String>),
-    Category { browse_id: String, result: Result<Vec<YTItem>, String> },
-    MoodCovers { browse_id: String, params: Option<String>, covers: Vec<String> },
+    Moods(crate::i18n::Language, Result<Vec<MoodSection>, String>),
+    Category { language: crate::i18n::Language, browse_id: String, params: Option<String>, result: Result<Vec<YTItem>, String> },
     Artist { id: String, result: Result<ArtistData, String> },
     ArtistEditorial { id: String, apple: Option<crate::canvas::ArtistEditorial> },
     Profiles(ProfileNews),
@@ -263,11 +284,12 @@ enum Request {
     SetLyricsOffset { song_id: String, offset_ms: i32 },
     Canvas { song: SongItem, high_quality: bool },
     CollectionCanvas { key: String, title: String, artist: String, is_album: bool, first_song: Option<SongItem>, high_quality: bool },
-    Stream { song: SongItem, high_quality: bool, fresh: bool, handoff: Option<String> },
-    DownloadSong { song: SongItem, high_quality: bool },
+    Stream { request_id: u64, song: SongItem, high_quality: bool, fresh: bool, first_route: usize, handoff: Option<String> },
+    DownloadSong { song: SongItem, high_quality: bool, playlist: Option<String> },
     DownloadPlaylist { playlist: DownloadPlaylist, continuation: Option<String>, high_quality: bool },
     RetryDownloadLyrics(Option<String>),
     SaveDownloadCovers,
+    RemovePlaylist(String),
     UngroupDownload(String),
     RemoveDownload { id: String, cancel: bool },
     // songs keep failing, so playback's connections and youtube session start over
@@ -289,7 +311,7 @@ enum Request {
     RecordListen { song: SongItem, started_ms: i64, listened_ms: i64 },
     CheckpointListen(PendingListen),
     GetSettings,
-    UpdateSettings(AppSettings),
+    UpdateSettings(AppSettings, Option<mpsc::Sender<Result<(), String>>>),
     StorageStats,
     ClearCache,
     ExportUserData,
@@ -315,7 +337,7 @@ enum Request {
     LinkRemoteCommand { action: String, position: Option<f64>, value: Option<Value> },
     LinkRemoteQueue { action: String, index: i64 },
     LinkRemotePlay { songs: Vec<SongItem>, index: usize, position: f64, mode: String, title: Option<String> },
-    LinkHandOver { id: String, songs: Vec<SongItem>, index: usize, position: f64, paused: bool },
+    LinkHandOver { id: String, playback: PlayerMirror },
     LinkTakeOver(String),
     LinkUpdatePlayer(PlayerMirror),
     NowPlaying(Accounts, Listen),
@@ -328,7 +350,6 @@ enum Request {
     SearchSuggestions { query: String, hide_explicit: bool },
     Moods,
     Category { browse_id: String, params: Option<String> },
-    MoodCovers { browse_id: String, params: Option<String> },
     Artist(String),
     ArtistEditorial { id: String, name: String },
     Profile(ProfileEdit),
@@ -338,6 +359,7 @@ enum Request {
     ModulePickFile,
     ModuleSave(Module),
     ModuleRemove(String),
+    MonochromeSession(bool),
     ArtistClip { id: String, url: String, high_quality: bool },
     SongAbout(SongItem),
     VideoStream { song: SongItem, high_quality: bool },
@@ -377,17 +399,38 @@ impl Backend {
         // Read once before the first frame. A standalone build has no installer seed.
         let path = profile_dir.join("Library.json");
         let library = Library::open(path.clone());
-        #[cfg(windows)]
-        if let Some(seed) = std::env::current_exe().ok()
-            .and_then(|exe| std::fs::read_to_string(exe.with_file_name("Mochy.locale")).ok())
         {
+            #[allow(unused_mut)]
             let mut settings = runtime.block_on(library.get_settings());
             let key = "/behavior/language";
-            if !path.exists() && settings.prefs.pointer(key).is_none()
-                && matches!(seed.trim(), "es" | "en" | "ko" | "fr" | "pt-BR")
+            #[cfg(windows)]
+            if !path.exists() && settings.prefs.pointer(key).is_none() {
+                let seed = std::env::current_exe().ok()
+                    .and_then(|exe| std::fs::read_to_string(exe.with_file_name("Mochy.locale")).ok());
+                if let Some(seed) = seed.as_deref().map(str::trim)
+                    .filter(|seed| matches!(*seed, "es" | "en" | "ko" | "fr" | "pt-BR"))
+                {
+                    settings.prefs["behavior"]["language"] = serde_json::json!(seed);
+                    runtime.block_on(library.update_settings(settings.clone()))?;
+                }
+            }
+            #[cfg(windows)]
+            if let Some(seed) = std::env::current_exe().ok()
+                .and_then(|exe| std::fs::read_to_string(exe.with_file_name("tools").join("graphics.json")).ok())
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             {
-                settings.prefs["behavior"]["language"] = serde_json::json!(seed.trim());
-                runtime.block_on(library.update_settings(settings.clone()))?;
+                // Apply once per installation, so later in-app changes survive restarts.
+                if let (Some(mode @ ("auto" | "light" | "full")), Some(id)) =
+                    (seed["mode"].as_str(), seed["id"].as_str().filter(|id| id.len() == 32))
+                {
+                    if settings.prefs.pointer("/appearance/graphicsInstall").and_then(Value::as_str) != Some(id)
+                        && (settings.prefs["appearance"].is_null() || settings.prefs["appearance"].is_object())
+                    {
+                        settings.prefs["appearance"]["graphicsProfile"] = serde_json::json!(mode);
+                        settings.prefs["appearance"]["graphicsInstall"] = serde_json::json!(id);
+                        runtime.block_on(library.update_settings(settings.clone()))?;
+                    }
+                }
             }
             crate::i18n::set_choice(settings.prefs.pointer(key).and_then(Value::as_str).unwrap_or("system"));
         }
@@ -397,18 +440,16 @@ impl Backend {
             .name("mochy-backend".into())
             .spawn(move || {
                 runtime.block_on(async move {
-                    let innertube = InnerTube::new();
+                    let innertube = InnerTube::with_browse_language(|| crate::i18n::current_language().code());
                     let lyrics = LyricsService::new(innertube.clone());
                     let recommender = Recommender::new(innertube.clone());
 
                     download_store.load_saved();
                     let local = LocalMusic::new(&library.data_dir());
-                    let mods = Arc::new(tokio::sync::RwLock::new(modules::load(&library.data_dir())));
+                    let mods = Arc::new(tokio::sync::RwLock::new(catalogs::load_profile(&library.data_dir())));
                     let link = LinkHub::new(library.clone(), local.clone());
                     // caps concurrent cover decodes so startup shelves never pile up dozens of decoded bitmaps in ram
                     let image_gate = Arc::new(tokio::sync::Semaphore::new(4));
-                    // caps concurrent mood category cover prefetches to avoid YouTube rate-limiting
-                    let mood_gate = Arc::new(tokio::sync::Semaphore::new(3));
                     let download_gate = Arc::new(tokio::sync::Semaphore::new(2));
                     let lyrics_batch = Arc::new(tokio::sync::Semaphore::new(1));
                     let cover_batch = Arc::new(tokio::sync::Semaphore::new(1));
@@ -554,7 +595,6 @@ impl Backend {
                         let mods = mods.clone();
                         let recommender = recommender.clone();
                         let image_gate = image_gate.clone();
-                        let mood_gate = mood_gate.clone();
                         let mcp_host = mcp_host.clone();
                         let (innertube, lyrics, library, local, link, outgoing, lib_outgoing, link_outgoing, wake) = (
                             innertube.clone(),
@@ -569,7 +609,7 @@ impl Backend {
                         );
                         tokio::spawn(async move {
                             let result = async { Ok::<_, String>(match request {
-                                Request::Home => Some(Reply::Home(innertube.home(None).await)),
+                                Request::Home => Some(Reply::Home(crate::i18n::current_language(), innertube.home(None).await)),
                                 Request::Recommend { hide_explicit } => {
                                     recommend(&recommender, &library, hide_explicit, &outgoing, &wake).await;
                                     None
@@ -693,41 +733,38 @@ impl Backend {
                                     let clip = crate::canvas::collection_clip(&innertube.http, &key, &title, &artist, is_album, first_song.as_ref(), high_quality).await;
                                     Some(Reply::CollectionCanvas { key, clip })
                                 }
-                                Request::Stream { song, high_quality, fresh, handoff } => {
+                                Request::Stream { request_id, song, high_quality, fresh, first_route, handoff } => {
                                     let song_id = song.id.clone();
-                                    if let Some(playable) = downloads.playable(&song) {
-                                        return Ok(Some(Reply::Stream { song_id, handoff, result: Ok(playable) }));
-                                    }
-                                    if song.source.as_deref() == Some(downloads::SOURCE) {
-                                        let result = Err("This download is no longer available.".into());
-                                        return Ok(Some(Reply::Stream { song_id, handoff, result }));
-                                    }
-                                    if fresh {
-                                        innertube.invalidate_stream(&song_id).await;
-                                    }
-                                    // a module that plays songs gets the first go, and youtube plays what none of them have
-                                    let sources: Vec<Module> = mods.read().await.iter().filter(|m| m.enabled && m.plays_songs()).cloned().collect();
-                                    let mut result = linked_or_local(&link, &local, &song).await;
-                                    if song.source.is_none() {
-                                        for module in &sources {
-                                            if let Some(found) = modules::find_stream(&innertube.http, module, &track_of(&song)).await {
-                                                if library.get_settings().await.prefs.pointer("/advanced/showStreamSourceToast").and_then(Value::as_bool) == Some(true) {
-                                                    let _ = outgoing.send(Reply::Toast(format!("Playing from {}.", found.module)));
-                                                }
-                                                result = Some(Ok(start_module_stream(&innertube, &song_id, found)));
-                                                break;
+                                    let result = if song.source.as_deref() == Some(downloads::SOURCE) {
+                                        downloads.playable(&song).ok_or_else(|| "This download is no longer available.".to_string())
+                                    } else if let Some(local) = linked_or_local(&link, &local, &song).await {
+                                        local
+                                    } else {
+                                        let sources: Vec<Module> = mods.read().await.iter().filter(|m| m.enabled && m.plays_songs()).cloned().collect();
+                                        let route = find_module_route(&innertube.http, &sources, &song, first_route).await;
+                                        if let Some((id, mut found)) = route {
+                                            if first_route == 0 && library.get_settings().await.prefs.pointer("/advanced/showStreamSourceToast").and_then(Value::as_bool) == Some(true) {
+                                                let _ = outgoing.send(Reply::Toast(format!("Playing from {}.", found.module)));
                                             }
+                                            found.module = id.to_string();
+                                            Ok(start_module_stream(&innertube, &song_id, found))
+                                        } else if catalogs::owns(&song) {
+                                            Err("No hay una fuente disponible. Comprueba la sesión de Monochrome.".into())
+                                        } else if first_route <= MODULE_ROUTES.len() {
+                                            if fresh { innertube.invalidate_stream(&song_id).await; }
+                                            match start_stream(&innertube, &song_id, high_quality).await {
+                                                Ok(playable) => Ok(playable),
+                                                Err(error) => downloads.playable(&song).ok_or(error),
+                                            }
+                                        } else {
+                                            downloads.playable(&song).ok_or_else(|| "No available copy of this track.".to_string())
                                         }
-                                    }
-                                    let result = match result {
-                                        Some(r) => r,
-                                        None => start_stream(&innertube, &song_id, high_quality).await,
                                     };
-                                    Some(Reply::Stream { song_id, handoff, result })
+                                    Some(Reply::Stream { request_id, song_id, handoff, result })
                                 }
-                                Request::DownloadSong { song, high_quality } => {
+                                Request::DownloadSong { song, high_quality, playlist } => {
                                     let song = downloads::original_song(song);
-                                    if let Some((generation, cancelled)) = downloads.begin(song.clone()) {
+                                    if let Some((generation, cancelled)) = downloads.begin_queued(song.clone(), playlist.as_deref()) {
                                         wake();
                                         let done = tokio::select! {
                                             _ = cancelled => None,
@@ -775,7 +812,7 @@ impl Backend {
                                             Some(Reply::Toast("Couldn't save this playlist in Downloads.".into()))
                                         } else {
                                             for song in supported {
-                                                let _ = requests.send(Request::DownloadSong { song, high_quality });
+                                                let _ = requests.send(Request::DownloadSong { song, high_quality, playlist: Some(id.clone()) });
                                             }
                                             wake();
                                             if let Some(url) = art {
@@ -822,6 +859,11 @@ impl Backend {
                                     };
                                     let (saved, total) = save_missing_covers(&downloads, &innertube, &library, &cover_gate, &wake).await;
                                     Some(Reply::Toast(format!("Saved {saved} of {total} missing covers.")))
+                                }
+                                Request::RemovePlaylist(id) => {
+                                    let result = downloads.remove_playlist(&id);
+                                    wake();
+                                    result.err().map(|_| Reply::Toast("Couldn't remove this download.".into()))
                                 }
                                 Request::UngroupDownload(id) => {
                                     let result = downloads.update_playlist(&id, None);
@@ -970,9 +1012,13 @@ impl Backend {
                                     None
                                 }
                                 Request::GetSettings => Some(Reply::Settings(library.get_settings().await)),
-                                Request::UpdateSettings(settings) => {
+                                Request::UpdateSettings(settings, receipt) => {
                                     let prev = library.get_settings().await;
-                                    let saved = library.update_settings(settings).await?;
+                                    let result = library.update_settings(settings).await;
+                                    if let Some(receipt) = receipt {
+                                        let _ = receipt.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                                    }
+                                    let saved = result?;
                                     // a phone this computer steers takes the change too, without holding up the save
                                     let hub = link.clone();
                                     tokio::spawn(async move { hub.follow_settings().await });
@@ -1224,9 +1270,9 @@ impl Backend {
                                     }
                                     None
                                 }
-                                Request::LinkHandOver { id, songs, index, position, paused } => {
-                                    let has_song = !songs.is_empty();
-                                    let result = match link.hand_over(&id, songs, index, position, paused).await {
+                                Request::LinkHandOver { id, playback } => {
+                                    let has_song = !playback.queue.is_empty();
+                                    let result = match link.hand_over(&id, playback).await {
                                         Ok(name) if has_song => LinkReply::Toast(format!("Playing on {name}.")),
                                         Ok(name) => LinkReply::Toast(format!("Controlling {name}")),
                                         Err(error) => LinkReply::RemoteError(error),
@@ -1271,32 +1317,41 @@ impl Backend {
                                 },
                                 Request::LastfmConnect { key, secret } => Some(Reply::Integration(lastfm_sign_in(&innertube.http, &key, &secret).await)),
                                 Request::Search { query, filter, hide_explicit } => {
-                                    let result = match filter.as_deref() {
-                                        None => innertube.search_summary(&query).await.map(|s| {
-                                            let top = s.top.filter(|item| !hide_explicit || !is_explicit_item(item));
-                                            let sections = s
-                                                .sections
-                                                .into_iter()
-                                                .filter_map(|mut sec| {
-                                                    sec.items = strip_explicit(sec.items, hide_explicit);
-                                                    (!sec.items.is_empty()).then_some(sec)
-                                                })
-                                                .collect();
-                                            SearchOutcome {
-                                                top,
-                                                sections,
-                                                items: Vec::new(),
-                                                corrected_query: s.corrected_query,
-                                                did_you_mean: s.did_you_mean,
-                                                continuation: None,
-                                            }
-                                        }),
-                                        Some(f) => innertube.search(&query, f).await.map(|r| SearchOutcome {
-                                            items: strip_explicit(r.items, hide_explicit),
-                                            continuation: r.continuation,
-                                            ..SearchOutcome::default()
-                                        }),
+                                    let extra = catalogs::sections(&innertube.http, &mods, &query, filter.is_none(), hide_explicit);
+                                    let primary = async {
+                                        match filter.as_deref() {
+                                            None => innertube.search_summary(&query).await.map(|s| {
+                                                let top = s.top.filter(|item| !hide_explicit || !is_explicit_item(item));
+                                                let sections = s
+                                                    .sections
+                                                    .into_iter()
+                                                    .filter_map(|mut sec| {
+                                                        sec.items = strip_explicit(sec.items, hide_explicit);
+                                                        (!sec.items.is_empty()).then_some(sec)
+                                                    })
+                                                    .collect();
+                                                SearchOutcome {
+                                                    top,
+                                                    sections,
+                                                    items: Vec::new(),
+                                                    corrected_query: s.corrected_query,
+                                                    did_you_mean: s.did_you_mean,
+                                                    continuation: None,
+                                                }
+                                            }),
+                                            Some(f) => innertube.search(&query, f).await.map(|r| SearchOutcome {
+                                                items: strip_explicit(r.items, hide_explicit),
+                                                continuation: r.continuation,
+                                                ..SearchOutcome::default()
+                                            }),
+                                        }
                                     };
+                                    let (mut result, extra) = tokio::join!(primary, extra);
+                                    if !extra.is_empty() {
+                                        let mut outcome = result.unwrap_or_default();
+                                        outcome.sections.extend(extra);
+                                        result = Ok(outcome);
+                                    }
                                     Some(Reply::Search { query, filter, result: result.map_err(|_| "Couldn't search right now. Check your connection and try again.".to_string()) })
                                 }
                                 Request::SearchMore { query, filter, token, hide_explicit } => {
@@ -1314,18 +1369,11 @@ impl Backend {
                                     }
                                     Err(_) => None,
                                 },
-                                Request::Moods => Some(Reply::Moods(innertube.moods_and_genres().await.map_err(|_| "Couldn't load the categories.".to_string()))),
+                                Request::Moods => Some(Reply::Moods(crate::i18n::current_language(), innertube.moods_and_genres().await.map_err(|_| "Couldn't load the categories.".to_string()))),
                                 Request::Category { browse_id, params } => {
+                                    let language = crate::i18n::current_language();
                                     let result = innertube.browse_section(&browse_id, params.as_deref()).await.map_err(|_| "Couldn't open this category. Try again.".to_string());
-                                    Some(Reply::Category { browse_id, result })
-                                }
-                                Request::MoodCovers { browse_id, params } => {
-                                    let _permit = mood_gate.acquire_owned().await.ok();
-                                    let covers = match innertube.browse_section(&browse_id, params.as_deref()).await {
-                                        Ok(items) => pick_mood_covers(&items),
-                                        Err(_) => Vec::new(),
-                                    };
-                                    Some(Reply::MoodCovers { browse_id, params, covers })
+                                    Some(Reply::Category { language, browse_id, params, result })
                                 }
                                 Request::Artist(id) => {
                                     let result = match innertube.artist(&id).await {
@@ -1433,14 +1481,34 @@ impl Backend {
                                         *slot = module;
                                     }
                                     modules::save(&library.data_dir(), &next)?;
+                                    if list.iter().any(|m| catalogs::provider(m) == Some("monochrome") && m.enabled)
+                                        && !next.iter().any(|m| catalogs::provider(m) == Some("monochrome") && m.enabled && m.values.get("streamer").is_none_or(|s| s.trim().is_empty())) {
+                                        crate::monochrome::cancel(false);
+                                    }
                                     *list = next;
                                     Some(Reply::Modules(list.clone()))
                                 }
+                                Request::MonochromeSession(login) => {
+                                    let allowed = mods.read().await.iter().any(|m| catalogs::provider(m) == Some("monochrome")
+                                        && (!login || (m.enabled && m.values.get("streamer").is_none_or(|s| s.trim().is_empty()))));
+                                    if !allowed { return Ok(None); }
+                                    if login {
+                                        let ok = crate::monochrome::verify().await;
+                                        Some(Reply::Toast(if ok { "Monochrome conectado." } else { "No se completó la verificación de Monochrome." }.into()))
+                                    } else {
+                                        crate::monochrome::cancel(true);
+                                        Some(Reply::Modules(mods.read().await.clone()))
+                                    }
+                                }
                                 Request::ModuleRemove(id) => {
                                     let mut list = mods.write().await;
+                                    if list.iter().any(|m| m.id == id && m.is_builtin()) { return Ok(None); }
                                     let next: Vec<_> = list.iter().filter(|m| m.id != id).cloned().collect();
                                     modules::save(&library.data_dir(), &next)?;
                                     for removed in list.iter().filter(|m| m.id == id) {
+                                        if catalogs::provider(removed) == Some("monochrome") {
+                                            crate::monochrome::cancel(true);
+                                        }
                                         modules::remove_files(removed);
                                     }
                                     *list = next;
@@ -1557,16 +1625,23 @@ impl Backend {
     }
 
     // fresh skips the link youtube gave last time, for a retry after it stopped working
-    pub fn stream(&self, song: &SongItem, high_quality: bool, fresh: bool) {
-        self.stream_for_handoff(song, high_quality, fresh, None);
+    pub fn stream(&self, song: &SongItem, high_quality: bool, fresh: bool) -> u64 {
+        self.stream_for_handoff(song, high_quality, fresh, None)
     }
 
-    pub fn stream_for_handoff(&self, song: &SongItem, high_quality: bool, fresh: bool, handoff: Option<String>) {
-        let _ = self.requests.send(Request::Stream { song: song.clone(), high_quality, fresh, handoff });
+    pub fn stream_for_handoff(&self, song: &SongItem, high_quality: bool, fresh: bool, handoff: Option<String>) -> u64 {
+        self.stream_from_route(song, high_quality, fresh, handoff, 0)
+    }
+
+    pub fn stream_from_route(&self, song: &SongItem, high_quality: bool, fresh: bool, handoff: Option<String>, first_route: usize) -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request_id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.requests.send(Request::Stream { request_id, song: song.clone(), high_quality, fresh, first_route, handoff });
+        request_id
     }
 
     pub(crate) fn download_song(&self, song: SongItem, high_quality: bool) {
-        let _ = self.requests.send(Request::DownloadSong { song, high_quality });
+        let _ = self.requests.send(Request::DownloadSong { song, high_quality, playlist: None });
     }
 
     pub(crate) fn download_playlist(&self, playlist: DownloadPlaylist, continuation: Option<String>, high_quality: bool) {
@@ -1579,6 +1654,10 @@ impl Backend {
 
     pub(crate) fn save_download_covers(&self) {
         let _ = self.requests.send(Request::SaveDownloadCovers);
+    }
+
+    pub(crate) fn remove_playlist(&self, id: String) {
+        let _ = self.requests.send(Request::RemovePlaylist(id));
     }
 
     pub(crate) fn ungroup_download(&self, id: String) {
@@ -1611,6 +1690,10 @@ impl Backend {
 
     pub fn module_save(&self, module: Module) {
         let _ = self.requests.send(Request::ModuleSave(module));
+    }
+
+    pub fn monochrome_session(&self, login: bool) {
+        let _ = self.requests.send(Request::MonochromeSession(login));
     }
 
     pub fn module_remove(&self, id: String) {
@@ -1681,8 +1764,14 @@ impl Backend {
         let _ = self.requests.send(Request::SaveSession(session));
     }
 
+    pub fn save_settings_with_receipt(&self, settings: AppSettings) -> mpsc::Receiver<Result<(), String>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.requests.send(Request::UpdateSettings(settings, Some(tx)));
+        rx
+    }
+
     pub fn update_settings(&self, settings: AppSettings) {
-        let _ = self.requests.send(Request::UpdateSettings(settings));
+        let _ = self.requests.send(Request::UpdateSettings(settings, None));
     }
 
     pub fn storage_stats(&self) {
@@ -1791,8 +1880,8 @@ impl Backend {
     }
 
     // what plays here goes over to a paired device, which this computer then steers
-    pub fn link_hand_over(&self, id: String, songs: Vec<SongItem>, index: usize, position: f64, paused: bool) {
-        let _ = self.requests.send(Request::LinkHandOver { id, songs, index, position, paused });
+    pub fn link_hand_over(&self, id: String, playback: PlayerMirror) {
+        let _ = self.requests.send(Request::LinkHandOver { id, playback });
     }
 
     pub fn link_take_over(&self, id: String) {
@@ -1839,13 +1928,6 @@ impl Backend {
 
     pub fn category(&self, browse_id: &str, params: Option<&str>) {
         let _ = self.requests.send(Request::Category { browse_id: browse_id.to_string(), params: params.map(str::to_string) });
-    }
-
-    pub fn mood_covers(&self, browse_id: &str, params: Option<&str>) {
-        let _ = self.requests.send(Request::MoodCovers {
-            browse_id: browse_id.to_string(),
-            params: params.map(str::to_string),
-        });
     }
 
     pub fn artist(&self, id: &str) {
@@ -2060,7 +2142,11 @@ async fn load_collection(innertube: &InnerTube, library: &Library, id: &Collecti
                 return Ok(Collection { title, subtitle, cover, songs, continuation: None });
             }
             let page = innertube.playlist(playlist_id).await.map_err(sorry)?;
-            let subtitle = page.playlist.author.clone().or(page.playlist.song_count_text.clone()).unwrap_or_else(|| "Playlist".into());
+            let subtitle = page.playlist.author.clone().unwrap_or_else(|| {
+                page.playlist.song_count_text.as_deref()
+                    .map(|count| crate::i18n::tr(count.into()).into_owned())
+                    .unwrap_or_else(|| crate::i18n::tr_str("Playlist").into())
+            });
             Ok(Collection { title: page.playlist.title, subtitle, cover: page.playlist.thumbnail, songs: page.songs, continuation: page.continuation })
         }
     }
@@ -2076,6 +2162,13 @@ fn song_count_label(count: usize) -> String {
 }
 
 fn install_module(dir: &Path, list: &mut Vec<modules::Module>, module: modules::Module) -> Result<(), String> {
+    if catalogs::retired(&module) {
+        return Err("Este proveedor ya no está disponible.".into());
+    }
+    if catalogs::provider(&module).is_some() {
+        modules::remove_files(&module);
+        return Err(format!("{} ya está incluido en Ajustes → Integraciones.", module.name));
+    }
     let validate = |shader: &Path| {
         let result = std::fs::read_to_string(shader).map_err(|e| e.to_string())
             .and_then(|source| crate::gfx::agsl_check(&source));
@@ -2196,21 +2289,22 @@ async fn recommend(recommender: &Recommender, library: &Library, hide_explicit: 
             wake();
         }
     };
+    let language = crate::i18n::current_language();
     let taste = Taste::new(&library.listening().await);
     let songs = async {
-        send(Reply::Recommended(RowKind::BecauseYouLike, recommender.because_you_like(&taste, hide_explicit).await));
+        send(Reply::Recommended(language, RowKind::BecauseYouLike, recommender.because_you_like(&taste, hide_explicit).await));
     };
     let genres = async {
         let (yours, fresh) = recommender.genres(&taste, hide_explicit).await;
-        send(Reply::Recommended(RowKind::YourGenre, yours));
-        send(Reply::Recommended(RowKind::NewGenre, fresh));
+        send(Reply::Recommended(language, RowKind::YourGenre, yours));
+        send(Reply::Recommended(language, RowKind::NewGenre, fresh));
     };
     let artists = async {
         let pages = recommender.artist_pages(&taste).await;
         let (live, music) = recommend::artist_videos(&pages, hide_explicit);
         send(Reply::ArtistVideos { live, music });
-        send(Reply::Recommended(RowKind::NewFromArtists, recommend::new_from_artists(&pages, hide_explicit).into_iter().collect()));
-        send(Reply::Recommended(RowKind::MoreLike, recommender.more_like(&taste, &pages, hide_explicit).await));
+        send(Reply::Recommended(language, RowKind::NewFromArtists, recommend::new_from_artists(&pages, hide_explicit).into_iter().collect()));
+        send(Reply::Recommended(language, RowKind::MoreLike, recommender.more_like(&taste, &pages, hide_explicit).await));
     };
     tokio::join!(songs, genres, artists);
 }
@@ -2264,6 +2358,38 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 // what a module is asked about, the song's name, its first artist, album and length
+async fn find_module_route(http: &reqwest::Client, sources: &[Module], song: &SongItem, first_route: usize) -> Option<(&'static str, modules::Found)> {
+    let track = track_of(song);
+    // A catalog selection pins only the first request. On failure search by
+    // recording metadata, keeping the original queue item and media ID.
+    if first_route == 0 && catalogs::owns(song) {
+        let module = sources.iter().find(|m| m.enabled && catalogs::source(m) == song.source.as_deref())?;
+        let id = catalogs::provider(module)?;
+
+        return catalogs::resolve(http, module, song).await.map(|found| (id, found));
+    }
+    for &id in MODULE_ROUTES.iter().skip(first_route) {
+        if matches!(id, "navidrome" | "navidrome-secondary") {
+            if let Some(found) = navidrome::resolve(http, &track, id).await {
+                return Some((id, found));
+            }
+            if id == "navidrome-secondary" { continue; }
+        }
+        let Some(module) = sources.iter().find(|m| {
+            m.enabled && m.plays_songs() && catalogs::provider(m).or_else(|| m.id.strip_prefix("web.")).or_else(|| m.id.strip_prefix("zip.")) == Some(id)
+        }) else { continue };
+        let stream = if catalogs::provider(module).is_some() {
+            catalogs::resolve(http, module, song).await
+        } else {
+            modules::find_stream(http, module, &track).await
+        };
+        if let Some(found) = stream {
+            return Some((id, found));
+        }
+    }
+    None
+}
+
 fn track_of(song: &SongItem) -> modules::Track {
     modules::Track {
         title: song.title.clone(),
@@ -2354,7 +2480,12 @@ fn start_module_stream(innertube: &Arc<InnerTube>, song_id: &str, found: modules
 }
 
 // turns youtube's reason into a plain sentence, so a dropped connection isn't blamed on youtube
+pub(crate) const YOUTUBE_DENIED: &str = "YouTube denied audio access (403). Try the embedded player.";
+
 fn classify_stream_error(reason: &str) -> String {
+    if reason.ends_with("audio range request returned HTTP 403") {
+        return YOUTUBE_DENIED.into();
+    }
     let lower = reason.to_lowercase();
     // the bot check is youtube doubting this computer for a while, not this song needing an account
     if lower.contains("not a bot") {
@@ -2371,7 +2502,7 @@ fn classify_stream_error(reason: &str) -> String {
 
 async fn youtube_audio(innertube: &InnerTube, song_id: &str, high_quality: bool) -> Result<StreamInfo, String> {
     // youtube's player answer sometimes never comes, and past this saying so beats a song that silently never starts
-    let asked = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, high_quality)).await;
+    let asked = tokio::time::timeout(STREAM_TIMEOUT, innertube.native_stream(song_id, high_quality)).await;
     let info = match asked {
         Ok(Ok(info)) => info,
         Ok(Err(reason)) => {
@@ -2405,7 +2536,7 @@ fn youtube_meta(song_id: &str, info: &StreamInfo) -> StreamMeta {
 }
 
 // asks youtube where the song lives and starts downloading it, answering as soon as the first bytes can
-async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: bool) -> Result<Playable, String> {
+pub(crate) async fn start_stream(innertube: &Arc<InnerTube>, song_id: &str, high_quality: bool) -> Result<Playable, String> {
     let info = youtube_audio(innertube, song_id, high_quality).await?;
     let buffer = StreamBuffer::new();
     let (duration, loudness_db) = (info.approx_duration, info.loudness_db);
@@ -2497,7 +2628,11 @@ async fn transfer_audio(innertube: &InnerTube, song_id: &str, high_quality: bool
         let http = innertube.play_http();
         let mut fetched = None;
         for attempt in 0..DOWNLOAD_TRIES {
-            let mut request = http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + DOWNLOAD_CHUNK - 1)).timeout(Duration::from_secs(20));
+            if attempt > 0 && matches!(target, Transfer::Stream(buffer) if buffer.standby_ready()) {
+                return Err("The primary audio stream disconnected.".into());
+            }
+            let chunk_size = DOWNLOAD_CHUNK;
+            let mut request = http.get(&info.url).header("Range", format!("bytes={}-{}", at, at + chunk_size - 1)).timeout(Duration::from_secs(20));
             for (k, v) in &info.headers {
                 request = request.header(k, v);
             }
@@ -2514,7 +2649,7 @@ async fn transfer_audio(innertube: &InnerTube, song_id: &str, high_quality: bool
             if refreshes < MAX_REFRESHES && info.expires_at_unix > 0 {
                 refreshes += 1;
                 innertube.invalidate_stream(song_id).await;
-                if let Ok(Ok(fresh)) = tokio::time::timeout(STREAM_TIMEOUT, innertube.stream(song_id, high_quality)).await {
+                if let Ok(Ok(fresh)) = tokio::time::timeout(STREAM_TIMEOUT, innertube.native_stream(song_id, high_quality)).await {
                     if fresh.codec == info.codec {
                         info = fresh;
                         continue;
@@ -2596,6 +2731,9 @@ async fn take_answer(mut response: reqwest::Response, target: &mut Transfer<'_, 
                 break;
             }
         }
+    }
+    if cut && matches!(target, Transfer::Stream(buffer) if buffer.standby_ready()) {
+        return Taken::Stop;
     }
     if total.is_none_or(|t| *at >= t) && !cut {
         Taken::Finished
@@ -2748,6 +2886,15 @@ async fn save_missing_covers(downloads: &Arc<Downloads>, innertube: &Arc<InnerTu
 }
 
 async fn fetch_image(innertube: &InnerTube, url: String, width: u32, height: u32, blur: f32, fit: bool) -> Option<Pixels> {
+    let embedded = match url.as_str() {
+        crate::images::MONOCHROME_LOGO => Some(include_bytes!("../assets/monochrome.png").as_slice()),
+        _ => crate::images::playlist_covers::embedded(&url),
+    };
+    if let Some(bytes) = embedded {
+        return tokio::task::spawn_blocking(move || cover_pixels(bytes, width, height, blur, false, fit))
+            .await
+            .ok()?;
+    }
     if let Some(path) = local_image_path(&url) {
         return tokio::task::spawn_blocking(move || {
             let bytes = std::fs::read(&path).ok()?;
@@ -2855,40 +3002,38 @@ fn strip_explicit(items: Vec<YTItem>, hide: bool) -> Vec<YTItem> {
     items.into_iter().filter(|i| !is_explicit_item(i)).collect()
 }
 
-// picks up to 2 unique non-empty cover URLs from a mood category, prioritising playlists and songs first
-fn pick_mood_covers(items: &[YTItem]) -> Vec<String> {
-    fn push_unique(out: &mut Vec<String>, url: Option<&str>) {
-        if out.len() >= 2 {
-            return;
-        }
-        if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-            if !out.iter().any(|existing| existing == u) {
-                out.push(u.to_string());
+#[cfg(test)]
+mod tests {
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "Requires network and audio output for the 100-300 Hz test sweep"]
+    async fn live_youtube_startup() {
+        let tube = InnerTube::new();
+        let id = "57NPFdV44WI";
+        let mut player = crate::audio::Player::new();
+        player.set_volume(0.08);
+        let mut reference = None;
+        for pair in 1..=5 {
+            tube.invalidate_stream(id).await;
+            for warm in [false, true] {
+                let start = std::time::Instant::now();
+                let audio = start_stream(&tube, id, true).await.unwrap();
+                assert_eq!(audio.meta.provider, "YouTube Music");
+                let resolved = start.elapsed();
+                player.load(audio.buffer, 58.0, None);
+                while !player.has_played_samples() {
+                    assert!(start.elapsed().as_secs() < 30 && player.error().is_none());
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let first = start.elapsed();
+                let decoded = player.stats().unwrap().decoded;
+                let quality = (decoded.codec.unwrap(), decoded.sample_rate.unwrap(), decoded.channels.unwrap(), audio.meta.bitrate);
+                println!("pair={pair} warm={warm} resolved={resolved:?} first={first:?} quality={quality:?}");
+                assert_eq!(reference.get_or_insert(quality.clone()), &quality);
+                player.stop();
             }
         }
     }
-    let mut out: Vec<String> = Vec::with_capacity(2);
-    for item in items {
-        if matches!(item, YTItem::Playlist(_) | YTItem::Song(_)) {
-            push_unique(&mut out, item.thumbnail());
-        }
-        if out.len() >= 2 {
-            return out;
-        }
-    }
-    for item in items {
-        if !matches!(item, YTItem::Playlist(_) | YTItem::Song(_)) {
-            push_unique(&mut out, item.thumbnail());
-        }
-        if out.len() >= 2 {
-            break;
-        }
-    }
-    out
-}
 
-#[cfg(test)]
-mod tests {
     #[test]
     #[ignore = "requires the four Android ZIPs in MOCHY_THEME_FIXTURES and a writable MOCHY_THEME_TEST_DIR"]
     fn install_android_theme_archives() {
@@ -2928,6 +3073,31 @@ mod tests {
             }
             println!("{zip}: imported and reopened ({shader_count} effects, {page_count} pages, font {family:?})");
         }
+
+        let root = output.join("theme-switching").join("Mochy");
+        let kanso_zip = fixtures.join("Kanso v1.3.2.zip");
+        let mahiru_zip = fixtures.join("mahiru-ui.zip");
+        let mut modules = mochy_core::modules::load(&root);
+        let kanso = mochy_core::modules::install_file(&root, &kanso_zip).unwrap();
+        let kanso_dir = std::path::PathBuf::from(kanso.dir.as_ref().unwrap());
+        super::install_module(&root, &mut modules, kanso).unwrap();
+        let mahiru = mochy_core::modules::install_file(&root, &mahiru_zip).unwrap();
+        let mahiru_dir = std::path::PathBuf::from(mahiru.dir.as_ref().unwrap());
+        super::install_module(&root, &mut modules, mahiru).unwrap();
+        let persisted = mochy_core::modules::load(&root);
+        assert_eq!(persisted.iter().filter(|module| module.enabled).map(|module| module.id.as_str()).collect::<Vec<_>>(), ["zip.com.mahiru.music"]);
+        assert_eq!(persisted.len(), 2);
+        assert!(kanso_dir.is_dir() && mahiru_dir.is_dir());
+
+        let kanso = mochy_core::modules::install_file(&root, &kanso_zip).unwrap();
+        let new_kanso_dir = std::path::PathBuf::from(kanso.dir.as_ref().unwrap());
+        super::install_module(&root, &mut modules, kanso).unwrap();
+        let persisted = mochy_core::modules::load(&root);
+        assert_eq!(persisted.iter().filter(|module| module.enabled).map(|module| module.id.as_str()).collect::<Vec<_>>(), ["zip.kanso"]);
+        assert_eq!(persisted.len(), 2);
+        assert!(!kanso_dir.exists());
+        assert!(new_kanso_dir.is_dir() && mahiru_dir.is_dir());
+        println!("Kanso → Mahiru → Kanso: one active theme after each switch, assets retained for the disabled theme, replaced assets removed");
     }
 
     use super::*;
@@ -2943,6 +3113,44 @@ mod tests {
             "id": "offline_001", "title": "Offline test", "artists": [], "thumbnail": ""
         })).unwrap();
         (path, downloads, song)
+    }
+
+    #[tokio::test]
+    async fn recovery_skips_missing_recording_and_duplicate_module() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for expected in ["monochrome", "navidrome"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                let mut reader = BufReader::new(&socket);
+                reader.read_line(&mut line).unwrap();
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap() != 0 && header != "\r\n" { header.clear(); }
+                assert!(line.starts_with(&format!("GET /{expected}/search?")));
+                let title = if expected == "monochrome" { "Fixture (Live)" } else { "Fixture" };
+                let body = json!({"tracks":[{"title":title,"artist":"Fixture artist","duration":64,"streamURL":"http://127.0.0.1/fixture"}]}).to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let module = |id: &str, path: &str| serde_json::from_value::<Module>(json!({
+            "id":id, "base":format!("{base}/{path}"), "name":path, "version":"1", "description":"",
+            "resources":["search","stream"], "enabled":true, "addedAt":0
+        })).unwrap();
+        let sources = [
+            module("web.unknown", "unexpected"), module("web.monochrome", "monochrome"),
+            module("zip.monochrome", "unexpected"), module("web.navidrome", "navidrome"),
+        ];
+        let song: SongItem = serde_json::from_value(json!({
+            "id":"fixture","title":"Fixture","artists":[{"name":"Fixture artist"}],"duration":64,"thumbnail":""
+        })).unwrap();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (id, found) = find_module_route(&http, &sources, &song, 0).await.unwrap();
+        assert_eq!(id, "navidrome");
+        assert_eq!(found.url, "http://127.0.0.1/fixture");
+        assert!(find_module_route(&http, &sources, &song, following_route(id).unwrap()).await.is_none());
+        server.join().unwrap();
     }
 
     #[test]
@@ -3050,6 +3258,10 @@ mod tests {
             "[00:00.00]First test line\n[00:00.10]Second test line", LyricsProvider::LrcLib,
         ).unwrap();
         downloads.commit(&song, generation, &pending, &StreamMeta::default(), Some(0.2), total).unwrap();
+        assert!(downloads.is_ready(&song));
+        let mut local = song.clone();
+        local.source = Some("local".into());
+        assert!(!downloads.is_ready(&local));
         assert!(downloads.ready_without_lyrics(&song));
         assert!(downloads.save_lyrics(&song, &lyrics, true).unwrap());
         assert!(!downloads.save_lyrics(&song, &lyrics, true).unwrap());
@@ -3065,6 +3277,8 @@ mod tests {
         assert_eq!(playable.buffer.len(), total);
         assert_eq!(playable.duration, Some(0.2));
         let offline = downloads::offline_song(&reopened.rows()[0]).unwrap();
+        assert!(reopened.is_ready(&song));
+        assert!(reopened.is_ready(&offline));
         assert_eq!(reopened.lyrics(&offline), Some(lyrics));
         assert_eq!(offline.thumbnail, song.thumbnail);
         assert_eq!(std::fs::read(reopened.song_cover(&offline)).unwrap(), cover);
@@ -3073,10 +3287,73 @@ mod tests {
         reopened.cancel_or_delete(&song.id, true).unwrap();
         assert!(reopened.playable(&song).is_some());
         reopened.cancel_or_delete(&song.id, false).unwrap();
+        assert!(!reopened.is_ready(&song));
+        assert!(!reopened.is_ready(&offline));
         reopened.load_saved();
         assert!(reopened.rows().is_empty());
         assert!(reopened.playable(&song).is_none());
         assert!(reopened.lyrics(&song).is_none());
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn redownload_restores_badges_for_both_playlists_without_duplicates() {
+        let (profile, downloads, song) = download_fixture();
+        for id in ["list_a", "list_b"] {
+            downloads.update_playlist(id, Some(DownloadPlaylist {
+                id: id.into(), title: id.into(), songs: vec![song.clone()],
+                cover: None, cover_file: None,
+            })).unwrap();
+        }
+        let audio_path = profile.join("Downloads").join(&song.id).join("audio");
+        for attempt in 0..2 {
+            let (generation, _cancel) = downloads.begin(song.clone()).unwrap();
+            assert!(downloads.begin(song.clone()).is_none());
+            let pending = downloads.pending(generation).unwrap();
+            std::fs::write(pending.audio(), b"fixture").unwrap();
+            downloads.commit(&song, generation, &pending, &StreamMeta::default(), None, 7).unwrap();
+            assert!(downloads.begin(song.clone()).is_none());
+            for ready in [true, false] {
+                if !ready {
+                    if attempt == 1 { break; }
+                    downloads.cancel_or_delete(&song.id, false).unwrap();
+                }
+                let reopened = Downloads::new(&profile);
+                reopened.load_saved();
+                assert_eq!(audio_path.exists(), ready);
+                assert_eq!(reopened.rows().len(), usize::from(ready));
+                let lists = reopened.playlists();
+                assert_eq!(lists.len(), 2);
+                for list in lists {
+                    assert_eq!(list.songs.len(), 1);
+                    assert_eq!(list.songs[0].id, song.id);
+                    assert_eq!(reopened.is_ready(&list.songs[0]), ready);
+                }
+            }
+        }
+        downloads.remove_playlist("list_a").unwrap();
+        assert!(audio_path.exists());
+        assert!(downloads.has_playlist("list_b"));
+        downloads.remove_playlist("list_b").unwrap();
+        assert!(downloads.begin_queued(song.clone(), Some("list_b")).is_none());
+        assert!(!audio_path.exists());
+        downloads.load_saved();
+        assert!(downloads.playlists().is_empty());
+        std::fs::remove_dir_all(profile).unwrap();
+    }
+
+    #[test]
+    fn removing_playlist_cancels_active_and_skips_queued_tracks() {
+        let (profile, downloads, song) = download_fixture();
+        downloads.update_playlist("list", Some(DownloadPlaylist {
+            id: "list".into(), title: "List".into(), songs: vec![song.clone(), song.clone()],
+            cover: None, cover_file: None,
+        })).unwrap();
+        let (_, mut cancelled) = downloads.begin_queued(song.clone(), Some("list")).unwrap();
+        downloads.remove_playlist("list").unwrap();
+        assert_eq!(cancelled.try_recv(), Ok(()));
+        assert!(downloads.rows().is_empty());
+        assert!(downloads.begin_queued(song, Some("list")).is_none());
         std::fs::remove_dir_all(profile).unwrap();
     }
 
@@ -3160,6 +3437,7 @@ mod tests {
 
     #[test]
     fn stream_error_messages_distinguish_network_from_youtube() {
+        assert_eq!(classify_stream_error("VISIONOS: audio range request returned HTTP 403"), super::YOUTUBE_DENIED);
         assert_eq!(
             classify_stream_error("VISIONOS: Network error: error sending request"),
             "Couldn't reach YouTube. Check your connection and try again."
@@ -3172,56 +3450,5 @@ mod tests {
             classify_stream_error("VISIONOS: only serves the start of the song"),
             "YouTube wouldn't hand over this song. Try again in a moment."
         );
-    }
-
-    #[test]
-    fn pick_mood_covers_prioritizes_playlists_and_songs_with_dedupe() {
-        use mochy_core::youtube::models::{AlbumItem, PlaylistItem};
-        let album = YTItem::Album(AlbumItem {
-            browse_id: "a1".into(),
-            playlist_id: None,
-            title: "Album".into(),
-            artists: vec![],
-            year: None,
-            thumbnail: "https://example.com/album.jpg".into(),
-            explicit: false,
-        });
-        let empty_pl = YTItem::Playlist(PlaylistItem {
-            id: "p0".into(),
-            title: "Empty".into(),
-            author: None,
-            song_count_text: None,
-            thumbnail: Some("   ".into()),
-        });
-        let song1 = YTItem::Song(SongItem {
-            id: "s1".into(),
-            title: "Song 1".into(),
-            artists: vec![],
-            album: None,
-            duration: None,
-            thumbnail: "https://example.com/1.jpg".into(),
-            explicit: false,
-            music_video_type: None,
-            source: None,
-        });
-        let dup_pl = YTItem::Playlist(PlaylistItem {
-            id: "p1".into(),
-            title: "Dup".into(),
-            author: None,
-            song_count_text: None,
-            thumbnail: Some("https://example.com/1.jpg".into()),
-        });
-        let pl2 = YTItem::Playlist(PlaylistItem {
-            id: "p2".into(),
-            title: "Playlist 2".into(),
-            author: None,
-            song_count_text: None,
-            thumbnail: Some("https://example.com/2.jpg".into()),
-        });
-        let picks = pick_mood_covers(&[album.clone(), empty_pl, song1, dup_pl, pl2]);
-        assert_eq!(picks, vec!["https://example.com/1.jpg", "https://example.com/2.jpg"]);
-
-        let fallback = pick_mood_covers(&[album]);
-        assert_eq!(fallback, vec!["https://example.com/album.jpg"]);
     }
 }

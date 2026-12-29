@@ -16,6 +16,7 @@ struct Bytes {
     total: Option<u64>,
     done: bool,
     failed: bool,
+    standby: Option<std::sync::Weak<StreamBuffer>>,
     // the player moved on, so the download stops and a decoder waiting on it lets go
     dropped: bool,
 }
@@ -65,6 +66,20 @@ impl StreamBuffer {
         }
     }
 
+    pub fn set_standby(&self, other: &Arc<StreamBuffer>) {
+        if let Backing::Memory { bytes, .. } = &self.backing {
+            if let Ok(mut state) = bytes.lock() {
+                state.standby = Some(Arc::downgrade(other));
+            }
+        }
+    }
+
+    pub fn standby_ready(&self) -> bool {
+        let Backing::Memory { bytes, .. } = &self.backing else { return false };
+        let standby = bytes.lock().ok().and_then(|state| state.standby.as_ref()?.upgrade());
+        standby.is_some_and(|buffer| buffer.is_complete())
+    }
+
     pub fn finish(&self, ok: bool) {
         if let Backing::Memory { bytes, arrived } = &self.backing {
             if let Ok(mut b) = bytes.lock() {
@@ -107,6 +122,13 @@ impl StreamBuffer {
     pub fn has_enough(&self, bytes_needed: usize) -> bool {
         match &self.backing {
             Backing::Memory { bytes, .. } => bytes.lock().map(|b| b.done && !b.failed || b.data.len() >= bytes_needed).unwrap_or(false),
+            Backing::File { .. } => true,
+        }
+    }
+
+    pub(super) fn is_complete(&self) -> bool {
+        match &self.backing {
+            Backing::Memory { bytes, .. } => bytes.lock().is_ok_and(|b| b.done && !b.failed),
             Backing::File { .. } => true,
         }
     }

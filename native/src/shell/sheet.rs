@@ -1,6 +1,6 @@
 // the sheet every menu shares, the phone's song menu look (YouTubeSongMenu.kt), big cards up top and groups of rows under, rising from the button or pointer that opened it
 
-use super::settings_prefs::{animated_covers_enabled, blur_enabled, canvas_high_quality, high_quality_stream, pref_bool, set_pref, yt_video_enabled};
+use super::settings_prefs::{animated_covers_enabled, canvas_high_quality, high_quality_stream, pref_bool, set_pref, yt_video_enabled};
 use super::Shell;
 use crate::backend::{CollectionId, PlaylistEdit, LOCAL_LIKED_ID};
 use crate::gfx::{Color, Rect, Scene, TextSystem};
@@ -41,8 +41,10 @@ pub(crate) enum Target {
 enum Act {
     ImportLyrics,
     Download,
+    RemoveDownload,
     PlayNext,
     AddToPlaylist,
+    ToggleLike,
     Share,
     ViewAlbum,
     ViewArtist,
@@ -67,7 +69,6 @@ enum Act {
     Forward,
     ThemeSettings,
     RelatedSearch,
-    Repeat,
     Speed,
     Translation,
 }
@@ -89,7 +90,6 @@ pub(super) enum Page {
     StreamInfo,
     SleepTimer,
     Output,
-    Repeat,
     Speed,
     Translation,
 }
@@ -148,7 +148,7 @@ impl SheetState {
         match self.page {
             Page::AboutSource => self.page = Page::AboutSong,
             Page::AboutSong | Page::StreamInfo => self.page = Page::SongDetails,
-            Page::SongDetails | Page::SleepTimer | Page::Output | Page::Repeat | Page::Speed | Page::Translation if self.return_to_actions => self.page = Page::Actions,
+            Page::SongDetails | Page::SleepTimer | Page::Output | Page::Speed | Page::Translation if self.return_to_actions => self.page = Page::Actions,
             Page::Playlists | Page::Delete => self.page = Page::Actions,
             _ => self.open = false,
         }
@@ -244,8 +244,10 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
     match target {
         Target::Song { song, playlist, queued } => {
             let from_player = shell.sheet.anchor == id("fp-more");
+            let liked = shell.liked_ids.contains(&song.id);
+            let like_item = Item(Act::ToggleLike, if liked { "heartFilled" } else { "heart" }, if liked { "Unlike" } else { "Like" });
             let mut groups = vec![
-                vec![Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist"), Item(Act::Share, "share", "Share"), Item(Act::ViewAlbum, "album", "View album"), Item(Act::ViewArtist, "artist", "View artist")],
+                vec![like_item, Item(Act::AddToPlaylist, "playlistAdd", "Add to a playlist"), Item(Act::Share, "share", "Share"), Item(Act::ViewAlbum, "album", "View album"), Item(Act::ViewArtist, "artist", "View artist")],
                 vec![Item(Act::StartRadio, "radio", "Start radio"), Item(Act::AddToQueue, "queueMusic", "Add to queue")],
             ];
             if from_player {
@@ -277,7 +279,6 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                     themed.push(Item(Act::RelatedSearch, "search", "Find live versions"));
                 }
                 let mut defaults = vec![
-                    Item(Act::Repeat, "repeat", "Repeat"),
                     Item(Act::Translation, "lyrics", "Translate lyrics"),
                     Item(Act::SongDetails, "info", "Song details"),
                     Item(Act::ToggleYtVideo, "play", "YouTube video"),
@@ -286,7 +287,7 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
                     Item(Act::Output, "volume", "Device output"),
                 ];
                 if shell.steer.is_none() {
-                    defaults.insert(1, Item(Act::Speed, "play", "Playback speed"));
+                    defaults.insert(0, Item(Act::Speed, "play", "Playback speed"));
                 }
                 let extra = defaults.into_iter().filter(|item| !themed.iter().any(|theme| theme.0 == item.0)).collect();
                 if !themed.is_empty() {
@@ -308,11 +309,14 @@ fn layout(shell: &Shell, target: &Target) -> ([Item; 2], Vec<Vec<Item>>) {
             if !take_out.is_empty() {
                 groups.push(take_out);
             }
-            let download = match song.source.as_deref() {
-                Some(s) if s.starts_with("link:") => "Copy to this computer",
-                _ => "Download",
+            let download = if shell.backend.downloads.is_ready(song) {
+                Item(Act::RemoveDownload, "downloadComplete", "Remove download")
+            } else if song.source.as_deref().is_some_and(|s| s.starts_with("link:")) {
+                Item(Act::Download, "download", "Copy to this computer")
+            } else {
+                Item(Act::Download, "download", "Download")
             };
-            ([Item(Act::Download, "download", download), Item(Act::PlayNext, "playlistPlay", "Play next")], groups)
+            ([download, Item(Act::PlayNext, "playlistPlay", "Play next")], groups)
         }
         Target::Album(album) => {
             let mut more = vec![Item(Act::Share, "share", "Share")];
@@ -388,7 +392,7 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
         }
         Page::SleepTimer => super::sleep_timer::clicks(shell, ui),
         Page::Output => super::play_on::clicks(shell, ui),
-        Page::Repeat | Page::Speed | Page::Translation => playback_option_clicks(shell, ui),
+        Page::Speed | Page::Translation => playback_option_clicks(shell, ui),
     }
 }
 
@@ -403,7 +407,6 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         Act::StreamInfo => Some(Page::StreamInfo),
         Act::SleepTimer => Some(Page::SleepTimer),
         Act::Output => Some(Page::Output),
-        Act::Repeat => Some(Page::Repeat),
         Act::Speed => Some(Page::Speed),
         Act::Translation => Some(Page::Translation),
         _ => None,
@@ -479,13 +482,14 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
                 shell.backend.save_from_device(song.clone());
                 shell.toast("Copying from the phone...".into());
             }
-            Some("local") | Some(crate::downloads::SOURCE) => shell.toast("This song is already on this computer.".into()),
-            _ if crate::downloads::supported(song) => {
+            Some("local") => shell.toast("This song is already on this computer.".into()),
+            Some(crate::downloads::SOURCE) | None if crate::downloads::supported(&crate::downloads::original_song(song.clone())) => {
                 shell.backend.download_song(song.clone(), high_quality_stream(&shell.settings));
-                shell.show_downloads();
+                shell.toast("Download started. Check Library → Downloads for progress.".into());
             }
             _ => shell.toast("This source doesn't support offline downloads.".into()),
         },
+        (Act::RemoveDownload, Target::Song { song, .. }) => shell.backend.remove_download(song.id.clone(), false),
         (Act::PlayNext, Target::Song { song, .. }) => {
             let again = shell.current.as_ref().is_some_and(|c| c.id == song.id);
             shell.play_next(song.clone());
@@ -494,6 +498,9 @@ fn action_clicks(shell: &mut Shell, ui: &Ui, target: Target) {
         (Act::AddToQueue, Target::Song { song, .. }) => {
             shell.add_to_queue(song.clone());
             shell.toast("Added to the end of the queue.".into());
+        }
+        (Act::ToggleLike, Target::Song { song, .. }) => {
+            shell.toggle_like_song(song.clone());
         }
         (Act::StartRadio, Target::Song { song, .. }) => {
             // the playing song keeps going with its radio behind it, and any other song starts its own
@@ -604,10 +611,28 @@ fn share(shell: &mut Shell, target: &Target) {
     shell.toast(if copied { "Link copied." } else { "Couldn't copy the link. Try again in a moment." }.into());
 }
 
+pub(super) fn theme_player_actions(shell: &mut Shell, ui: &Ui) {
+    let output = id("theme-fp-output");
+    let playlists = id("theme-card-playlists");
+    let page = [(output, Page::Output), (playlists, Page::Playlists)]
+        .into_iter().find(|(anchor, _)| ui.clicked(*anchor));
+    if page.is_none() && !ui.clicked(id("theme-fp-share")) { return; }
+    let Some(song) = shell.current.clone() else { return };
+    let target = Target::Song { song, playlist: None, queued: None };
+    if let Some((anchor, page)) = page {
+        shell.lyrics_menu = None;
+        open(shell, target, anchor, None);
+        shell.sheet.page = page;
+        shell.sheet.return_to_actions = false;
+    } else {
+        share(shell, &target);
+    }
+}
+
 // does then with the target's songs, straight away for a song or a collection that's already open, otherwise once they've loaded
 fn with_songs(shell: &mut Shell, target: &Target, then: Then) {
     let waiting = match target {
-        Target::Song { song, .. } => return finish(shell, vec![song.clone()], then),
+        Target::Song { song, .. } => return finish(shell, vec![song.clone()], then, None),
         Target::Album(album) => Waiting::Collection(CollectionId::Album(album.browse_id.clone())),
         Target::Playlist(p) => Waiting::Collection(CollectionId::Playlist(p.id.clone())),
         Target::Own { id, .. } => Waiting::Collection(CollectionId::Playlist(id.clone())),
@@ -616,7 +641,7 @@ fn with_songs(shell: &mut Shell, target: &Target, then: Then) {
     if let Waiting::Collection(cid) = &waiting {
         let open = shell.route.as_ref().filter(|r| r.opened.id == *cid).and_then(|r| r.loaded.as_ref()).and_then(|l| l.as_ref().ok());
         if let Some(songs) = open.map(|c| c.songs.clone()) {
-            return finish(shell, songs, then);
+            return finish(shell, songs, then, Some(cid.clone()));
         }
     }
     match &waiting {
@@ -641,20 +666,23 @@ fn arrived(shell: &mut Shell, what: &Waiting, songs: Option<Vec<SongItem>>) {
     }
     let Some((_, then)) = shell.sheet.pending.take() else { return };
     match songs {
-        Some(songs) => finish(shell, songs, then),
+        Some(songs) => finish(shell, songs, then, match what {
+            Waiting::Collection(id) => Some(id.clone()),
+            Waiting::Artist(_) => None,
+        }),
         None => shell.toast("Couldn't load the songs. Check your connection and try again.".into()),
     }
 }
 
-fn finish(shell: &mut Shell, songs: Vec<SongItem>, then: Then) {
+fn finish(shell: &mut Shell, songs: Vec<SongItem>, then: Then, source: Option<CollectionId>) {
     let Some(first) = songs.first().cloned() else {
         return shell.toast("nothing here".into());
     };
     let count = songs.len();
     match then {
-        Then::Play => shell.play_list(songs, 0),
+        Then::Play => shell.play_collection(songs, 0, source),
         Then::Shuffle => {
-            shell.play_list(songs, 0);
+            shell.play_collection(songs, 0, source);
             shell.set_shuffle(true);
         }
         Then::PlayNext => {
@@ -734,7 +762,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     scrim(ui, scene, text_system, id("sheet-scrim"), open, w, h);
     let width = match page {
         Page::Actions | Page::Playlists | Page::Delete => WIDTH,
-        Page::SongDetails | Page::AboutSource | Page::SleepTimer | Page::Output | Page::Repeat | Page::Speed | Page::Translation => 320.0,
+        Page::SongDetails | Page::AboutSource | Page::SleepTimer | Page::Output | Page::Speed | Page::Translation => 320.0,
         Page::AboutSong | Page::StreamInfo => 360.0,
     }
     .min((w - 32.0).max(260.0));
@@ -748,7 +776,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         },
         Page::SleepTimer => super::sleep_timer::build(shell, ui, show_back),
         Page::Output => super::play_on::build(shell, ui, show_back),
-        Page::Repeat | Page::Speed | Page::Translation => playback_options(shell, ui, page),
+        Page::Speed | Page::Translation => playback_options(shell, ui, page),
     };
     let draggable = shell.theme.active() && anchor == id("fp-more");
     let handle = id("theme-sheet-handle");
@@ -767,7 +795,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     } else {
         col().w_full().gap(GAP).children(body)
     };
-    let sheet = panel(id("sheet-panel"), open, rise, width, clamped, PAD, blur_enabled(&shell.settings))
+    let sheet = panel(id("sheet-panel"), open, rise, width, clamped, PAD, super::settings_prefs::blur_enabled(&shell.settings))
         .child_if(draggable, || row().id(handle).w_full().h(handle_height).no_shrink().center()
             .child(div().size(32.0, 4.0).radius(2.0).bg(Color::WHITE.with_alpha(0.30))))
         .child(inner);
@@ -793,7 +821,6 @@ const LANGUAGES: [(&str, &str); 6] = [
     ("es", "Español"), ("en", "English"), ("pt", "Português"),
     ("fr", "Français"), ("ja", "日本語"), ("ko", "한국어"),
 ];
-const REPEAT_CHOICES: [u8; 3] = [super::playback::REPEAT_OFF, super::playback::REPEAT_ALL, super::playback::REPEAT_ONE];
 
 pub(super) fn open_translation(shell: &mut Shell, anchor: Id) {
     let Some(song) = shell.current.clone() else { return };
@@ -804,11 +831,6 @@ pub(super) fn open_translation(shell: &mut Shell, anchor: Id) {
 
 fn playback_option_clicks(shell: &mut Shell, ui: &Ui) {
     match shell.sheet.page {
-        Page::Repeat => {
-            if let Some(mode) = REPEAT_CHOICES.iter().enumerate().find_map(|(i, mode)| ui.clicked(id_at("repeat-menu-choice", i)).then_some(*mode)) {
-                shell.set_repeat(mode);
-            }
-        }
         Page::Speed if shell.steer.is_none() => {
             if let Some(rate) = RATES.iter().enumerate().find_map(|(i, (rate, _))| ui.clicked(id_at("speed-menu-choice", i)).then_some(*rate)) {
                 shell.player.set_playback_rate(rate);
@@ -834,12 +856,6 @@ fn playback_options<'a>(shell: &Shell, ui: &mut Ui, page: Page) -> (Vec<El<'a>>,
     use super::settings::action_pill;
     let mut options = row().wrap().gap(7.0);
     let (title, note) = match page {
-        Page::Repeat => {
-            for (i, mode) in REPEAT_CHOICES.into_iter().enumerate() {
-                options = options.child(action_pill(ui, id_at("repeat-menu-choice", i), super::playback::repeat_label(mode), false, shell.repeat == mode));
-            }
-            ("Repeat", "")
-        }
         Page::Speed => {
             for (i, (rate, label)) in RATES.into_iter().enumerate() {
                 options = options.child(action_pill(ui, id_at("speed-menu-choice", i), label, false, shell.player.playback_rate() == rate));

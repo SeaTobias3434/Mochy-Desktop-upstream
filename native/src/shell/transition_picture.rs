@@ -1,21 +1,32 @@
 // the phone's TransitionPicture, two songs as rounded bars in a bow tie with the old one narrowing into the crossing while the next opens out of it
 
-use crate::gfx::{Color, Rect};
+use crate::gfx::{Color, Fill, Rect};
 use crate::ui::{paint, sub, Curve, El, Id, Painter, Ui};
 
 // overlap is how much of the width the blend takes (0 for gapless), and active lets a soft light drift along the songs
 pub(super) fn picture<'a>(ui: &mut Ui, me: Id, overlap: f32, active: bool) -> El<'a> {
-    let span = ui.anim(sub(me, 1), overlap.clamp(0.02, 0.9), 0.55, Curve::Ios);
-    let on = ui.anim(sub(me, 2), if active { 1.0 } else { 0.0 }, 0.5, Curve::Ease);
-    let time = ui.time();
-    // the drifting light needs frames only while it shows
-    if on > 0.01 {
-        ui.keep_moving();
-    }
-    paint(move |p: &mut Painter<'_>, r: Rect| draw(p, r, span, on, time))
+    preview(ui, me, overlap, active, true, None)
 }
 
-fn draw(p: &mut Painter<'_>, r: Rect, span: f32, on: f32, time: f32) {
+pub(super) fn crossmix<'a>(ui: &mut Ui, me: Id, overlap: f32, active: bool, animate: bool, level: f32) -> El<'a> {
+    preview(ui, me, overlap, active, animate, Some(if animate && active { level } else { 0.0 }))
+}
+
+fn preview<'a>(ui: &mut Ui, me: Id, overlap: f32, active: bool, animate: bool, knot: Option<f32>) -> El<'a> {
+    let span = ui.anim(sub(me, 1), overlap.clamp(0.02, 0.9), 0.55, Curve::Ios);
+    let on = ui.anim(sub(me, 2), if active { 1.0 } else { 0.0 }, 0.5, Curve::Ease);
+    let time = if active && animate { ui.time() } else { 0.0 };
+    // the drifting light needs frames only while it shows
+    if animate && on > 0.01 {
+        ui.keep_moving();
+    }
+    paint(move |p: &mut Painter<'_>, r: Rect| draw(p, r, span, on, time, knot))
+}
+
+fn draw(p: &mut Painter<'_>, r: Rect, span: f32, on: f32, time: f32, knot: Option<f32>) {
+    if r.w <= 24.0 || r.h <= 0.0 {
+        return;
+    }
     let left = r.x + (r.w * 0.06).clamp(10.0, 22.0);
     let right = r.right() - (left - r.x);
     let wide = right - left;
@@ -32,6 +43,15 @@ fn draw(p: &mut Painter<'_>, r: Rect, span: f32, on: f32, time: f32) {
     let sweep = left + (((time * 0.16) % 1.0) * 1.3 - 0.15) * wide;
     let sweep_w = wide * 0.08;
 
+    if let Some(level) = knot {
+        p.scene.fill(r, 14.0, Color::BLACK.with_alpha(0.34));
+        let pulse = (0.5 + 0.5 * (time * 2.8).sin()).powi(2);
+        p.scene.fill(r, 14.0, Fill::Radial {
+            center: (mid, cy), radius: (fade * 0.5, r.h * 0.48),
+            inner: Color::WHITE.with_alpha(0.07 + on * (0.06 + 0.09 * pulse + 0.10 * level)),
+            outer: Color::WHITE.with_alpha(0.0), eased: true,
+        });
+    }
     let step = 4.5;
     let bar_w = 1.8;
     let count = ((wide - step) / step) as i32;
@@ -47,6 +67,24 @@ fn draw(p: &mut Painter<'_>, r: Rect, span: f32, on: f32, time: f32) {
         let reach = (half * open * loud * (1.0 + 0.14 * near)).max(0.8);
         let alpha = ((0.22 + 0.5 * open) * edge + 0.35 * near).min(1.0);
         p.scene.fill(Rect::new(x - bar_w * 0.5, cy - reach, bar_w, reach * 2.0), bar_w * 0.5, Color::WHITE.with_alpha(alpha));
+    }
+
+    if knot.is_some() {
+        // Three phase-shifted strands weave where the two envelopes cross.
+        let reach = (fade * 0.55 + 8.0).min(wide * 0.5);
+        for strand in 0..3 {
+            let phase = strand as f32 * std::f32::consts::TAU / 3.0 + time * 1.4;
+            let mut offset = -reach;
+            while offset <= reach {
+                let d = offset / reach;
+                let bell = (1.0 - d * d).powi(2);
+                let y = cy + half * 0.5 * bell * (d * 7.5 + phase).sin();
+                let x = mid + offset;
+                p.scene.fill(Rect::new(x - 2.4, y - 2.4, 4.8, 4.8), 2.4, Color::WHITE.with_alpha((0.035 + 0.025 * on) * bell));
+                p.scene.fill(Rect::new(x - 0.85, y - 0.85, 1.7, 1.7), 0.85, Color::WHITE.with_alpha((0.14 + 0.19 * on) * bell));
+                offset += 1.2;
+            }
+        }
     }
 
     // the volume as two smooth lines crossing in the middle, drawn as a run of small dots

@@ -12,6 +12,7 @@ const WIDTH: f32 = 380.0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AlertAction {
+    YouTubeMusic,
     Retry,
     Skip,
     Dismiss,
@@ -23,6 +24,7 @@ impl AlertAction {
     fn label(self) -> &'static str {
         match self {
             Self::Retry => "Try again",
+            Self::YouTubeMusic => "YouTube",
             Self::Skip => "Next song",
             Self::Dismiss => "OK",
             Self::InstallUpdate => "Update now",

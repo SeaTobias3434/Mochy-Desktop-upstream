@@ -1577,6 +1577,32 @@ async fn fetch_yt_range(http: &reqwest::Client, stream: &VideoStreamInfo, start:
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires YouTube Music network access"]
+    fn live_youtube_music_video_decodes_changing_frames() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let client = mochy_core::youtube::innertube::InnerTube::new();
+        let video_id = "4NRXx6U8ABQ";
+        let stream = runtime.block_on(client.video_stream(video_id, false)).expect("resolve music video");
+        let player = super::YoutubeVideoPlayer::start(video_id.to_owned(), stream, false, std::sync::Arc::new(|| {}));
+        let now = std::time::Instant::now();
+        let mut first = None;
+        while now.elapsed() < std::time::Duration::from_secs(25) {
+            player.sync_clock(1.0 + now.elapsed().as_secs_f64(), false);
+            if let Some(frame) = player.latest.lock().unwrap().take_ready() {
+                if let Some(initial) = &first {
+                    if *initial != frame {
+                        println!("Music video decoded two distinct RGBA frames ({} bytes each)", frame.len());
+                        return;
+                    }
+                } else {
+                    first = Some(frame);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        panic!("music video did not produce two distinct frames");
+    }
     use super::*;
 
     const MASTER: &str = "https://mvod.itunes.apple.com/itunes-assets/x/P123.m3u8";

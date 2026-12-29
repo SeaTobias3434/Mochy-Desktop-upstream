@@ -7,7 +7,7 @@ use super::{lyrics, queue, volume, Shell};
 use crate::gfx::{Backdrop, Color, Edge, Fill, ImageId, Layer, Mask, Rect, Scene, TextSystem};
 use crate::theme::{bold, font, ACCENT, ACCENT_INK, BORDER_GLASS, GLASS_BLUR, GLASS_SATURATION, GLASS_TINT, SURFACE, SURFACE_HOVER, TEXT};
 use crate::transport::{play_glyph, skip_glyph};
-use crate::ui::{col, div, icon, id, row, sub, text, Curve, El, Id, Ui};
+use crate::ui::{col, div, icon, id, row, sub, text, text_raw, Curve, El, Id, Ui};
 use crate::video::VideoEdgeColors;
 use crate::widgets::{bounce, hover};
 use std::f32::consts::PI;
@@ -184,6 +184,21 @@ pub(super) struct Stage<'a> {
     pub controls_vis: f32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Horizontal {
+    Phone,
+    Tablet,
+}
+
+fn horizontal_mode(setting: Option<&str>, width: f32, height: f32) -> Option<Horizontal> {
+    if width <= height { return None; }
+    match setting {
+        Some("phone") => Some(Horizontal::Phone),
+        Some("tablet") => Some(Horizontal::Tablet),
+        _ => None,
+    }
+}
+
 // grows from the pill's own rectangle to the whole window, the panel rounds out mid flight and lands square with the content scaling along
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, open: f32, from: Rect, time: f32) {
     let full = Rect::new(0.0, 0.0, w, h);
@@ -219,11 +234,19 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
 
     // auto-hide transport buttons until hovered over the bottom-left player area (or paused/menu open), gliding the title & seek bar down cleanly when hidden
     let cw = w * COVER_FRAC;
-    let square = square_player(&shell.settings);
-    let card = Card::new(w, h);
+    let horizontal = horizontal_mode(shell.theme.setting("hMode"), w, h)
+        .filter(|_| !shell.theme.draws_full_cover());
+    let full_cover = shell.theme.draws_full_cover();
+    let square = !full_cover && (square_player(&shell.settings)
+        || matches!(shell.theme.setting("coverStyle"), Some("normal" | "layeredAlbum")));
+    let card = Card::new(w, h, shell.theme.artwork_scale());
     let pointer = ui.input.pointer;
     shell.fp_last_pointer = pointer;
-    let hovering_player = pointer.is_some_and(|(x, y)| if square { card.near_info(x, y) } else { x < cw && y > h * 0.62 });
+    let hovering_player = pointer.is_some_and(|(x, y)| {
+        if horizontal.is_some() { x > w * 0.45 && y > h * 0.62 }
+        else if square { card.near_info(x, y) }
+        else { x < cw && y > h * 0.62 }
+    });
     let hovering_corners = pointer.is_some_and(|(x, y)| {
         (x > w - 220.0 && y > h - 240.0)
             || (x > w - 160.0 && y < 100.0)
@@ -256,7 +279,8 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     );
 
     let song = id(shell.current.as_ref().map(|s| s.id.as_str()).unwrap_or(""));
-    let yt_active = shell.yt_video_image.is_some();
+    let media = shell.theme.cover_media(shell.yt_video_image, shell.canvas_image);
+    let yt_active = media.is_some() && media == shell.yt_video_image;
     let yt_fade = ui.flag(sub(id("fp-yt-bg-fade"), song), yt_active, if anim { 0.55 } else { 0.0 });
     let (edge_left, edge_right, edge_bottom) = shell.yt_ambient.colors(time);
 
@@ -291,24 +315,45 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
 
     super::module_theme::player(shell, scene, full, &url, time);
     let stage = Stage { w, h, url: &url, song, anim, yt_active, yt_fade, edge_left, edge_bottom, controls_vis };
-    if square {
-        player_square::draw(shell, ui, scene, text_system, &stage, &card);
-    } else {
-        dissolve_column(shell, ui, scene, text_system, &stage);
+    let horizontal_queue = horizontal.map(|mode| draw_horizontal(shell, ui, scene, text_system, &stage, mode));
+    if horizontal_queue.is_none() {
+        if full_cover {
+            draw_info(shell, ui, scene, text_system, &stage);
+        } else if square {
+            player_square::draw(shell, ui, scene, text_system, &stage, &card);
+        } else {
+            dissolve_column(shell, ui, scene, text_system, &stage);
+        }
     }
     super::module_theme::decorations(shell, scene, full, anim);
 
     // the right side, big airy lyrics with romanisation, or the queue when it's toggled
-    let swap = ui.flag(id("fp-queue-open"), shell.queue_open, if anim { 0.3 } else { 0.0 });
+    let card_lyrics = id("theme-card-lyrics");
+    let wants_card_lyrics = ui.clicked(card_lyrics);
+    if wants_card_lyrics { shell.queue_open = false; }
+    let show_card_lyrics = ui.memory::<bool>(card_lyrics);
+    if wants_card_lyrics { *show_card_lyrics = !*show_card_lyrics; }
+    let show_card_lyrics = *show_card_lyrics;
+    let queue_shown = if horizontal.is_some() { !shell.queue_open } else { shell.queue_open };
+    let swap = ui.flag(id("fp-queue-open"), queue_shown, if anim { 0.3 } else { 0.0 });
     let lyric_x = w * LYRICS_FROM;
-    let column = shell.theme.placement(2).apply(Rect::new(lyric_x, 0.0, (w - lyric_x - 20.0).max(200.0), h), w, h);
-    if swap < 0.999 {
+    let column = horizontal_queue.unwrap_or_else(|| shell.theme.placement(2)
+        .apply(Rect::new(lyric_x, 0.0, (w - lyric_x - 20.0).max(200.0), h), w, h));
+    let volume_card = !show_card_lyrics && shell.theme.setting("bottomCard") == Some("volume")
+        && shell.steered().is_none_or(|remote| remote.volume.is_some());
+    if swap < 0.999 && volume_card {
+        let card = col().w_full().gap(12.0).px(16.0).py(16.0).radius(16.0)
+            .bg(Color::BLACK.with_alpha(0.42)).opacity(1.0 - swap)
+            .child(text("Volume", bold(15.0, TEXT))).child(volume::bar(shell, ui, id("theme-card-volume")));
+        ui.render(scene, text_system, card, Rect::new(column.x + 12.0, h * 0.20, (column.w - 40.0).max(1.0), 90.0));
+    } else if swap < 0.999 {
         super::module_theme::lyrics_background(shell, scene, column, &url, time, anim);
+        draw_lyrics_card(shell, scene, column, &url, swap);
         let scale_pref = (shell.settings.lyrics_size as f32).clamp(0.8, 1.35);
         // bigger editorial default size and generous line spacing toward the bottom, with wide right pad so 1.06x active scale + blur never clips
         let size = ((w * 0.032).clamp(32.0, 56.0) * scale_pref).clamp(24.0, 68.0);
         let pad_right = (size * 1.45).max(58.0);
-        let look = lyrics::LyricsLook {
+        let mut look = lyrics::LyricsLook {
             view: id("fp-lyrics"),
             size,
             gap: size * 0.78,
@@ -318,7 +363,9 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
             blur_enabled: shell.settings.lyrics_blur && element_blur_enabled(&shell.settings),
             high_bloom: high_bloom_enabled(&shell.settings),
             romanize: romanize_enabled(&shell.settings),
-            animations: anim && shell.theme.lyric_animations(),
+            // Keep basic scrolling available even when light graphics disables effects.
+            animations: super::settings_prefs::pref_bool(&shell.settings, &["appearance", "animations"], true),
+            playing: shell.playing(),
             bloom_shader: shell.lyrics_bloom.clone(),
             edge_fade: square,
             };
@@ -328,6 +375,8 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         let now = shell.lyrics_clock();
         let sung = lyrics::sung_line(shell.shown_lyrics(), now);
         lyrics::follow(ui, &look, shell.shown_lyrics(), sung);
+        // Theme effects can be disabled independently of smooth scrolling.
+        look.animations = anim && shell.theme.lyric_animations();
         let pose = shell.theme.lyrics_motion(anim);
         let words = col().w_full().h_full().opacity((1.0 - swap) * pose.opacity)
             .offset(pose.x, pose.y - 16.0 * swap).scale(pose.scale).child(lyrics::view(ui, shell.shown_lyrics(), sung, &look, now));
@@ -341,8 +390,25 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
         }
     }
     if swap > 0.001 {
-        let list = queue::view(shell, ui, s, h * 0.14, 150.0);
+        let list = queue::view(shell, ui, s, h * 0.14, if horizontal.is_some() { 26.0 } else { 150.0 }, queue_shown);
         ui.render(scene, text_system, col().w_full().h_full().opacity(swap).offset(0.0, 16.0 * (1.0 - swap)).child(list), column);
+    }
+    if shell.theme.setting("bottomCard") == Some("volume") {
+        let controls = match shell.theme.setting("bottomCardbuttons") {
+            Some("speakerPlaylist") => Some(([("theme-fp-output", "volume", false),
+                ("theme-card-playlists", "playlistAdd", false)], shell.current.is_some())),
+            Some("queueLyrics") => Some(([("theme-fp-queue", "queue", queue_shown),
+                ("theme-card-lyrics", "lyrics", show_card_lyrics)], true)),
+            _ => None,
+        };
+        if let Some((actions, true)) = controls {
+            let mut row = row().gap(8.0);
+            for (key, glyph, on) in actions {
+                let button = sized_mode_pill_button(ui, id(key), glyph, on, 38.0);
+                row = row.child(button);
+            }
+            ui.render(scene, text_system, row, Rect::new(column.x + 12.0, h - 64.0, 84.0, 38.0));
+        }
     }
 
     // close and real os fullscreen buttons softly dim until hovered, sitting top-left over the cover on windows and linux so top-right stays clear for window controls
@@ -367,24 +433,80 @@ fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut 
     } else {
         ui.render(scene, text_system, close.opacity(corner_alpha), Rect::new(24.0, 24.0, 36.0, 36.0));
     }
+    if let Some(label) = shell.theme.album_label() {
+        let album = shell.current.as_ref().and_then(|song| song.album.as_ref()).map(|album| album.name.clone());
+        let header = col().w_full().align_center().gap(2.0)
+            .child(text_raw(label.to_owned(), font(11.0, Color::WHITE.with_alpha(0.90)).lines(1)))
+            .child_if(album.is_some(), || text_raw(album.unwrap_or_default(), bold(14.0, TEXT).lines(1)));
+        ui.render(scene, text_system, header, Rect::new(w * 0.25, 24.0, w * 0.5, 38.0));
+    }
     // while a phone is steered the speaker moves the phone's volume, and hides for an older phone that doesn't say its volume
     let speaker = shell.steered().is_none_or(|r| r.volume.is_some()).then(|| volume::control(shell, ui, anim));
-    let corner = corner_buttons(shell, ui, speaker, glass_on).opacity(corner_alpha);
+    let corner = corner_buttons(shell, ui, speaker, queue_shown, horizontal.is_none()).opacity(corner_alpha);
     ui.render(scene, text_system, corner, Rect::new(w - 220.0, h - 24.0 - CORNER_HEIGHT, 196.0, CORNER_HEIGHT));
+}
+
+fn draw_horizontal(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, stage: &Stage, mode: Horizontal) -> Rect {
+    let Stage { w, h, url, song, anim, controls_vis, .. } = *stage;
+    let split = w * if mode == Horizontal::Phone { 0.46 } else if w < 800.0 { 0.50 } else { 0.56 };
+    let queue = Rect::new(16.0, 0.0, split - 20.0, h);
+    let right = Rect::new(split + 6.0, 0.0, w - split - 6.0, h);
+    let cover = shell.images.theme(url).unwrap_or(Color::hex(0x2a2a2a));
+    let tint = |key, default| {
+        let value = shell.theme.setting(key).unwrap_or(default);
+        match value {
+            "remaining" => Color::hex(0x454545),
+            "accent" => shell.theme.accent(cover),
+            _ => shell.theme.color(value, cover).unwrap_or(cover),
+        }
+    };
+    scene.fill(Rect::new(0.0, 0.0, split, h), 0.0, tint("hLeft", "#5A5A5A").with_alpha(0.83));
+    scene.fill(right, 0.0, tint("hRight", "cover").with_alpha(0.86));
+
+    let media = shell.theme.cover_media(shell.yt_video_image, shell.canvas_image);
+    let art = if mode == Horizontal::Phone {
+        right
+    } else {
+        let side = (right.w - 124.0).min(h * 0.54).max(76.0);
+        Rect::new(right.x + (right.w - side) * 0.5, 60.0, side, side)
+    };
+    let radius = if mode == Horizontal::Phone { 0.0 } else { 14.0 };
+    let live = ui.flag(sub(id("horizontal-media"), song), media.is_some(), if anim { 0.35 } else { 0.0 });
+    let side = art.w.max(art.h);
+    let still = cover_fade::cover(ui, id("horizontal-cover"), url, anim, |u| {
+        shell.images.get(&shell.backend, u, side, side, scene.scale())
+    });
+    scene.push_clip(art, radius);
+    let image_rect = Rect::new(art.x + (art.w - side) * 0.5, art.y + (art.h - side) * 0.5, side, side);
+    still.draw(scene, image_rect, 0.0, 1.0 - live);
+    if let Some(image) = media { scene.image(image, image_rect, 0.0, live); }
+    scene.pop_clip();
+    if mode == Horizontal::Phone {
+        let top = h * 0.44;
+        scene.fill(Rect::new(right.x, top, right.w, h - top), 0.0, Fill::Linear {
+            from: (right.x, top), to: (right.x, h), start: Color::TRANSPARENT, end: Color::BLACK.with_alpha(0.88),
+        });
+    }
+    let controls = Rect::new(right.x, 0.0, (right.w - 66.0).max(1.0), h);
+    let info = info_block(shell, ui, controls.w, h, controls_vis, scene.scale());
+    ui.render(scene, text_system, info, controls);
+    queue
 }
 
 // the edge to edge look, the cover filling its side and melting into the wash with a reflection under it and the song over its foot
 fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, stage: &Stage) {
-    let Stage { w, h, url, song, anim, yt_active, yt_fade, edge_left, edge_bottom, controls_vis } = *stage;
+    let Stage { w, h, url, song, anim, yt_active, yt_fade, edge_left, edge_bottom, .. } = *stage;
     let (s, cw) = (scene.scale(), w * COVER_FRAC);
     // the artwork column, a sharp square cover (or live video) dissolving smoothly into the backdrop
     let glare = shell.images.glare(url);
     let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, cw, cw, s));
-    let live_canvas = shell.yt_video_image.or(shell.canvas_image);
+    let live_canvas = shell.theme.cover_media(shell.yt_video_image, shell.canvas_image);
     let canvas_fade = ui.flag(sub(id("fp-canvas-fade"), song), live_canvas.is_some(), if anim { 0.45 } else { 0.0 });
     let sq = cw.min(h * 0.74);
     let art = shell.theme.placement(0);
-    scene.push_transform(art.scale, (cw * 0.5, sq * 0.5), (art.dx * w, art.dy * h));
+    let artwork_scale = shell.theme.artwork_scale();
+    if artwork_scale != 1.0 { scene.push_clip(Rect::new(0.0, 0.0, cw, h), 0.0); }
+    scene.push_transform(art.scale * artwork_scale, (cw * 0.5, sq * 0.5), (art.dx * w, art.dy * h));
     if yt_fade < 0.999 {
         if let Some(soft) = shell.canvas_bg {
             draw_mirror(scene, soft, cw, sq, w, h, MIRROR_STRENGTH * canvas_fade * (1.0 - yt_fade));
@@ -401,7 +523,7 @@ fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         scene.push_layer(Layer::new(col_rect).mask(Mask::linear((cw - DISSOLVE, 0.0), (cw, 0.0), 1.0, 0.0).eased()));
 
         // below youtube video, melt into its calm bottom edge color instead of a moving blurred reflection
-        if yt_active {
+        if yt_active || shell.light_graphics() {
             scene.fill(
                 bot_rect,
                 0.0,
@@ -436,7 +558,7 @@ fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
         // progressive blur across the lower transition so artwork dissolves silkily behind the controls
         let seam_h = (sq * 0.30).clamp(96.0, 175.0);
-        if !yt_active {
+        if !yt_active && !shell.light_graphics() {
             let prog_y = (sq - seam_h).max(0.0);
             let prog_rect = Rect::new(0.0, prog_y, cw, h - prog_y);
             scene.backdrop(Backdrop::progressive(prog_rect, 38.0, Edge::Bottom).ramp(0.62));
@@ -456,21 +578,43 @@ fn dissolve_column(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         scene.pop_layer();
 
         // soft right edge progressive blur melting the cover into the lyrics backdrop
-        if !yt_active {
+        if !yt_active && !shell.light_graphics() {
             let band = Backdrop::progressive(Rect::new(cw - DISSOLVE - 50.0, 0.0, DISSOLVE + 110.0, h), 54.0, Edge::Right);
             scene.backdrop(band.mask(Mask::linear((cw, 0.0), (cw + 60.0, 0.0), 1.0, 0.0)));
         }
     }
 
     scene.pop_transform();
+    if artwork_scale != 1.0 { scene.pop_clip(); }
     // the panel shade and the glare guard as one gradient, clear where the dissolve starts and held from the cover's edge to the window's
     let cover_panel = 1.0 - (1.0 - PANEL_SHADE) * (1.0 - GLARE_SHADE * glare);
     let panel = cover_panel * (1.0 - yt_fade) + 0.12 * yt_fade;
     let from = cw - DISSOLVE;
     scene.fill(Rect::new(from, 0.0, w - from, h), 0.0, Fill::Linear { from: (from, 0.0), to: (cw, 0.0), start: Color::TRANSPARENT, end: Color::BLACK.with_alpha(panel) });
 
-    let info = info_block(shell, ui, cw, h, controls_vis);
-    ui.render(scene, text_system, info, shell.theme.placement(1).apply(Rect::new(0.0, 0.0, cw, h), w, h));
+    draw_info(shell, ui, scene, text_system, stage);
+}
+
+fn draw_info(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, stage: &Stage) {
+    let Stage { w, h, controls_vis, .. } = *stage;
+    let info_rect = shell.theme.placement(1).apply(Rect::new(0.0, 0.0, w * COVER_FRAC, h), w, h);
+    let info = info_block(shell, ui, info_rect.w, h, controls_vis, scene.scale());
+    ui.render(scene, text_system, info, info_rect);
+}
+
+fn draw_lyrics_card(shell: &Shell, scene: &mut Scene, column: Rect, url: &str, swap: f32) {
+    let card = Rect::new(column.x + 4.0, column.h * 0.14, (column.w - 48.0).max(1.0), column.h * 0.63);
+    let color = match shell.theme.setting("lyricsCard") {
+        Some("adaptive") => shell.images.theme(url).unwrap_or(Color::BLACK).lerp(Color::BLACK, 0.55).with_alpha(0.48),
+        Some("tones") => shell.images.theme(url).unwrap_or(Color::BLACK).with_alpha(0.65),
+        Some("dark") => Color::hex(0x121212).with_alpha(0.87),
+        Some("blur") => {
+            scene.backdrop(Backdrop::blur(card, 24.0).radius(20.0));
+            Color::BLACK.with_alpha(0.28)
+        }
+        _ => return,
+    };
+    scene.fill(card, 20.0, color.with_alpha(color.a * (1.0 - swap)));
 }
 
 // the soft cover warped over the whole window, the last song's wash staying underneath while the new one fades in over it
@@ -479,6 +623,14 @@ pub(super) fn wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h:
     let full = Rect::new(0.0, 0.0, w, h);
     let s = scene.scale();
     let soft = cover_fade::cover(ui, id("fp-wash"), url, anim, |u| shell.images.soft(&shell.backend, u));
+    if shell.light_graphics() {
+        scene.fill(full, 0.0, Color::hex(0x141414));
+        for (image, alpha) in [soft.under, soft.over].into_iter().flatten() {
+            scene.image(image, full, 0.0, alpha);
+        }
+        scene.fill(full, 0.0, Color::BLACK.with_alpha(0.45));
+        return;
+    }
     let Some(warp_shader) = shell.warp.as_ref() else {
         scene.fill(full, 0.0, Color::hex(0x141414));
         return;
@@ -486,7 +638,16 @@ pub(super) fn wash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, w: f32, h:
     if soft.gap() > 0.001 {
         scene.fill(full, 0.0, Color::hex(0x141414));
     }
-    let warp_t = if shell.settings.animated_backgrounds { time } else { 0.0 };
+    let warp_t = if shell.settings.animated_backgrounds {
+        let advance = shell.animate_player_backdrop();
+        let phase = shell.player_backdrop_phase.get_or_insert(time);
+        if advance {
+            *phase += ui.dt();
+        }
+        *phase
+    } else {
+        0.0
+    };
     // two quarter size passes only while a skip fades, one the rest of the time
     for (soft, alpha) in [soft.under, soft.over].into_iter().flatten() {
         let warp = warp_shader.effect().float2("resolution", w * s, h * s).float("time", warp_t).float("zoom", WARP_ZOOM).image_stretched("image", soft);
@@ -538,7 +699,7 @@ fn draw_mirror(scene: &mut Scene, soft: ImageId, cw: f32, sq: f32, w: f32, h: f3
 }
 
 // song title, progress bar with times, and auto-hiding modern transport ([Shuffle] [Prev] [Play] [Next] [Repeat])
-fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis: f32) -> El<'a> {
+fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis: f32, density: f32) -> El<'a> {
     let song = shell.current.clone();
     let (title, from) = match &song {
         Some(s) => {
@@ -548,7 +709,7 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
         }
         None => (crate::i18n::tr_str("Nothing playing").to_string(), crate::i18n::tr_str("Pick a song").to_string()),
     };
-    let pad_x = (cw * 0.11).clamp(36.0, 96.0);
+    let pad_x = (cw * 0.11).clamp(14.0, 96.0);
     let title_size = (cw * 0.042).clamp(22.0, 34.0);
     let (position, duration) = (shell.position(), shell.duration());
     let progress = if duration > 0.0 { (position / duration) as f32 } else { 0.0 };
@@ -559,17 +720,20 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
     // move both title/seek and transport down in lockstep so the seek bar can never overlap the buttons mid-transition
     let idle_settle = 58.0 * (1.0 - controls_vis);
     let transport_alpha = (controls_vis * controls_vis).clamp(0.0, 1.0);
-    let transport = transport_row(shell, ui).margin(8.0, 0.0, 0.0, 0.0).opacity(transport_alpha).offset(0.0, idle_settle + 10.0 * (1.0 - controls_vis));
+    let transport = transport_row(shell, ui, cw - 2.0 * pad_x, density)
+        .margin(8.0, 0.0, 0.0, 0.0).opacity(transport_alpha).offset(0.0, idle_settle + 10.0 * (1.0 - controls_vis));
 
     let info_id = id("fp-song-info");
     let info_lit = if song.is_some() { hover(ui, info_id) } else { 0.0 };
     let info_press = if song.is_some() { bounce(ui, info_id, 1.0, 0.985) } else { 1.0 };
+    let inline = inline_lyric(shell);
 
     col()
         .w_full()
         .h_full()
         .justify_end()
         .pad(0.0, pad_x, h * 0.055, pad_x)
+        .child_if(inline.is_some(), || text_raw(inline.unwrap_or_default(), bold(13.0, TEXT).lines(1)).margin(0.0, 0.0, 8.0, 0.0))
         .child(
             col()
                 .w_full()
@@ -593,6 +757,11 @@ fn info_block<'a>(shell: &mut Shell, ui: &mut Ui, cw: f32, h: f32, controls_vis:
                 .child(times.margin(4.0, 0.0, 0.0, 0.0)),
         )
         .child(transport)
+}
+
+pub(super) fn inline_lyric(shell: &Shell) -> Option<String> {
+    if !shell.theme.shows_inline_lyrics() { return None; }
+    lyrics::sung_text(shell.shown_lyrics(), shell.lyrics_clock()).map(str::to_owned)
 }
 
 // the seek line, thicker under the pointer and clicked anywhere along it to jump there
@@ -625,62 +794,144 @@ pub(super) fn time_row<'a>(position: f64, duration: f64) -> El<'a> {
         .child(text(clock(duration), font(12.5, Color::WHITE.with_alpha(0.72))))
 }
 
+const MODE_SIZE: f32 = 38.0;
+const SKIP_SIZE: f32 = 44.0;
+const PLAY_SIZE: f32 = 54.0;
+
+fn transport_fit(width: f32, modes: usize, themed_like: bool) -> (f32, f32) {
+    let mode_count = (modes + usize::from(themed_like)) as f32;
+    let gaps = mode_count + 2.0;
+    let default_gap = if themed_like { 12.0 } else { 18.0 };
+    let buttons = mode_count * MODE_SIZE + 2.0 * SKIP_SIZE + PLAY_SIZE;
+    let gap = ((width - buttons) / gaps).clamp(4.0, default_gap);
+    let scale = (width / (buttons + gap * gaps)).clamp(0.0, 1.0);
+    (gap * scale, scale)
+}
+
 // shuffle, previous, play, next and repeat in one row, the shell answers their clicks by id
-pub(super) fn transport_row<'a>(shell: &Shell, ui: &mut Ui) -> El<'a> {
-    let shuf_btn = mode_pill_button(ui, id("fp-shuffle"), "shuffle", shell.shuffle);
-    let rep_btn = mode_pill_button(ui, id("fp-repeat"),
-    if shell.repeat == 1 { "repeatOne" } else { "repeat" },
-    shell.repeat != 0);
+pub(super) fn transport_row<'a>(shell: &mut Shell, ui: &mut Ui, width: f32, density: f32) -> El<'a> {
+    let themed_like = shell.current.is_some() && shell.theme.declares_action("like");
+    let extras = shell.theme.setting("controls");
+    let (gap, scale) = transport_fit(width, if extras == Some("THREE") { 0 } else { 2 }, themed_like);
+    let mode_size = MODE_SIZE * scale;
+    let shuf_btn = sized_mode_pill_button(ui, id("fp-shuffle"), "shuffle", shell.shuffle, mode_size);
+    let rep_btn = sized_mode_pill_button(ui, id("fp-repeat"),
+        if shell.repeat == 1 { "repeatOne" } else { "repeat" }, shell.repeat != 0, mode_size);
+    let jump = |ui: &mut Ui, key, label| {
+        round_button(ui, id(key), text(label, bold(12.0, Color::WHITE)), mode_size)
+    };
+    let (left, right) = match extras {
+        Some("THREE") => (None, None),
+        Some("QUEUE_REPEAT" | "QUEUE_SHUFFLE") => {
+            let queue = sized_mode_pill_button(ui, id("theme-fp-queue"), "queue", shell.queue_open, mode_size);
+            (Some(queue), Some(if extras == Some("QUEUE_REPEAT") { rep_btn } else { shuf_btn }))
+        }
+        Some("TEN_SECONDS") => (Some(jump(ui, "theme-fp-back-ten", "−10")), Some(jump(ui, "theme-fp-forward-ten", "+10"))),
+        _ => (Some(shuf_btn), Some(rep_btn)),
+    };
 
     let prev_id = id("fp-prev");
     let next_id = id("fp-next");
     let play_id = id("fp-play");
     let (went_back, went_on) = (ui.clicked(prev_id), ui.clicked(next_id));
     let prev_glyph = skip_glyph(ui, prev_id, true, went_back, (24.0, 17.0), Color::WHITE);
-    let prev = round_button(ui, prev_id, prev_glyph, 44.0);
+    let prev = round_button(ui, prev_id, prev_glyph, SKIP_SIZE * scale);
     let next_glyph = skip_glyph(ui, next_id, false, went_on, (24.0, 17.0), Color::WHITE);
-    let next = round_button(ui, next_id, next_glyph, 44.0);
+    let next = round_button(ui, next_id, next_glyph, SKIP_SIZE * scale);
     let pose = shell.theme.transport_motion(shell.player.theme_audio(), animations_enabled(&shell.settings));
-    let play_glyph = play_glyph(ui, play_id, shell.playing(), (20.0, 24.0), Color::WHITE)
-        .scale(pose.scale).offset(pose.x, pose.y).opacity(pose.opacity);
-    let play = round_button(ui, play_id, play_glyph, 54.0);
-    let themed_like = shell.current.is_some() && shell.theme.declares_action("like");
-    row().justify_center().align_center().gap(if themed_like { 12.0 } else { 18.0 })
-        .child(shuf_btn).child(prev).child(play).child(next).child(rep_btn)
+    let play_size = PLAY_SIZE * scale;
+    let button = shell.theme.play_button();
+    let button_color = |key: &str| button.and_then(|button| button[key].as_str())
+        .and_then(|color| shell.theme.color(color, Color::WHITE));
+    let fill = button_color("fill").unwrap_or(Color::TRANSPARENT);
+    let mut ink = button_color("color").unwrap_or(Color::WHITE);
+    if fill.a >= 0.85 {
+        let lightness = |color: Color| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+        if (lightness(fill) - lightness(ink)).abs() < 0.35 {
+            ink = if lightness(fill) >= 0.5 { Color::BLACK } else { Color::WHITE };
+        }
+    }
+    let image = button.and_then(|button| shell.theme.play_image(button))
+        .and_then(|path| shell.images.get(&shell.backend, path, play_size, play_size, density));
+    let glyph = image.map_or_else(
+        || play_glyph(ui, play_id, shell.playing(), (20.0, 24.0), ink),
+        |asset| crate::ui::image(asset).size(play_size, play_size),
+    ).scale(pose.scale).offset(pose.x, pose.y).opacity(pose.opacity);
+    let play = tinted_round_button(ui, play_id, glyph, play_size, fill);
+    let mut transport = row().justify_center().align_center().gap(gap);
+    if let Some(left) = left { transport = transport.child(left); }
+    transport = transport.child(prev).child(play).child(next);
+    if let Some(right) = right { transport = transport.child(right); }
+    transport
         .child_if(themed_like, || {
             let pose = shell.theme.like_motion(false, animations_enabled(&shell.settings));
             row().offset(pose.x, pose.y).scale(pose.scale).opacity(pose.opacity)
-                .child(mode_pill_button(ui, id("theme-fp-like"),
-                    if shell.current_liked() { "heartFilled" } else { "heart" }, shell.current_liked()))
+                .child(sized_mode_pill_button(ui, id("theme-fp-like"),
+                    if shell.current_liked() { "heartFilled" } else { "heart" }, shell.current_liked(), mode_size))
         })
 }
 
 // shuffle and repeat beside prev and next, no disc at rest, a soft disc on hover and a bright icon with a dot when on
 pub(super) fn mode_pill_button<'a>(ui: &mut Ui, me: Id, name: &'static str, on: bool) -> El<'a> {
+    sized_mode_pill_button(ui, me, name, on, MODE_SIZE)
+}
+
+fn sized_mode_pill_button<'a>(ui: &mut Ui, me: Id, name: &'static str, on: bool, size: f32) -> El<'a> {
     let h = hover(ui, me);
     let press = bounce(ui, me, 1.08, 0.88);
     let fg = Color::WHITE.with_alpha(if on { 1.0 } else { 0.56 + 0.42 * h });
     row()
         .id(me)
-        .size(38.0, 38.0)
-        .radius(19.0)
+        .size(size, size)
+        .radius(size * 0.5)
         .center()
         .no_shrink()
         .bg(Color::WHITE.with_alpha(0.11 * h))
         .scale(press)
         .child(icon(name, 17.0, fg))
-        .child_if(on, || div().absolute(None, None, Some(3.0), Some(17.0)).size(4.0, 4.0).radius(2.0).bg(Color::WHITE))
+        .child_if(on, || div().absolute(None, None, Some(3.0), Some((size - 4.0) * 0.5)).size(4.0, 4.0).radius(2.0).bg(Color::WHITE))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spotify_horizontal_modes_require_a_landscape_window() {
+        use super::{horizontal_mode, Horizontal};
+        assert!(horizontal_mode(Some("phone"), 640.0, 540.0) == Some(Horizontal::Phone));
+        assert!(horizontal_mode(Some("tablet"), 1280.0, 720.0) == Some(Horizontal::Tablet));
+        assert!(horizontal_mode(Some("off"), 1280.0, 720.0).is_none());
+        assert!(horizontal_mode(Some("tablet"), 640.0, 800.0).is_none());
+    }
+
+    #[test]
+    fn playback_buttons_fit_the_smallest_desktop_player_columns() {
+        for (width, themed_like) in [(232.0, false), (232.0, true), (209.0, false), (209.0, true)] {
+            let (gap, scale) = super::transport_fit(width, 2, themed_like);
+            let buttons = if themed_like { 256.0 } else { 218.0 };
+            let gaps = if themed_like { 5.0 } else { 4.0 };
+            assert!(buttons * scale + gaps * gap <= width + 0.01);
+        }
+        assert_eq!(super::transport_fit(400.0, 2, true), (12.0, 1.0));
+        assert_eq!(super::transport_fit(400.0, 2, false), (18.0, 1.0));
+        assert_eq!(super::transport_fit(209.0, 0, false), (18.0, 1.0));
+    }
 }
 
 // a transport glyph on a disc that lights under the pointer and gives under a press
 pub(super) fn round_button<'a>(ui: &mut Ui, me: Id, glyph: El<'a>, size: f32) -> El<'a> {
+    tinted_round_button(ui, me, glyph, size, Color::TRANSPARENT)
+}
+
+fn tinted_round_button<'a>(ui: &mut Ui, me: Id, glyph: El<'a>, size: f32, fill: Color) -> El<'a> {
     let lit = hover(ui, me);
     let press = bounce(ui, me, 1.05, 0.90);
-    row().id(me).size(size, size).radius(size * 0.5).center().no_shrink().bg(Color::WHITE.with_alpha(0.13 * lit)).scale(press).child(glyph)
+    let background = if fill.a > 0.0 { fill.lerp(Color::WHITE, 0.13 * lit) } else { Color::WHITE.with_alpha(0.13 * lit) };
+    row().id(me).size(size, size).radius(size * 0.5).center().no_shrink().bg(background).scale(press).child(glyph)
 }
 
 // the volume on top, then the lyrics source and more buttons, and the queue button below, in the bottom right corner
-fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>, glass_on: bool) -> El<'a> {
+fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>, queue_shown: bool, queue_label: bool) -> El<'a> {
+    let glass_on = blur_enabled(&shell.settings);
     let more = id("fp-more");
     let queue = id("fp-queue");
     let source = id("fp-lyrics-src");
@@ -735,10 +986,18 @@ fn corner_buttons<'a>(shell: &Shell, ui: &mut Ui, speaker: Option<El<'a>>, glass
     if let Some(speaker) = speaker {
         buttons = buttons.child(speaker);
     }
-    buttons
+    buttons = buttons
         .child(disc(ui, source, "lyrics", shell.lyrics_menu.is_some()))
-        .child(disc(ui, more, "more", shell.sheet.is_open()))
-        .child(row().gap(10.0).align_center().child(text("Queue", bold(15.0, Color::WHITE.with_alpha(0.7)))).child(disc(ui, queue, "queue", shell.queue_open)))
+        .child(disc(ui, more, "more", shell.sheet.is_open()));
+    if shell.current.is_some() && shell.theme.shows_full_cover_actions() {
+        return buttons.child(row().gap(10.0).align_center()
+            .child(disc(ui, id("theme-fp-output"), "volume", false))
+            .child(disc(ui, id("theme-fp-share"), "share", false))
+            .child(disc(ui, queue, "queue", queue_shown)));
+    }
+    buttons.child(row().gap(10.0).align_center()
+        .child_if(queue_label, || text("Queue", bold(15.0, Color::WHITE.with_alpha(0.7))))
+        .child(disc(ui, queue, "queue", queue_shown)))
 }
 
 // seconds the way the player shows them, like 3 07

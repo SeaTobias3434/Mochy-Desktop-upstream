@@ -379,8 +379,6 @@ pub(crate) struct LineParts {
     // the lead as its own line (its words, its time), and the backing vocal as one when there is any
     pub lead: LyricLine,
     pub backing: Option<LyricLine>,
-    // a ttml background line sits in the middle like the phone's, and a bracketed one keeps its line's side
-    pub centered: bool,
     // the lead's readings, moved onto the lead's own text
     pub ruby: Rc<[Ruby]>,
     // the original byte each character of the lead came from, empty when nothing was taken out
@@ -417,12 +415,12 @@ fn is_close(c: char) -> bool {
 
 pub(crate) fn split_line(line: &LyricLine, end: f64) -> LineParts {
     let text = line.text.as_str();
-    let untouched = || LineParts { lead: line.clone(), backing: None, centered: false, ruby: line.ruby.as_slice().into(), origin: Vec::new() };
+    let untouched = || LineParts { lead: line.clone(), backing: None, ruby: line.ruby.as_slice().into(), origin: Vec::new() };
     // a ttml background vocal comes as its own timed line already
     if let Some(b) = line.backing.as_ref().filter(|b| !b.text.trim().is_empty()) {
         let b_end = b.words.last().map(|w| w.end).or(line.end).unwrap_or(end);
         let backing = LyricLine::new(line.id, b.time, b.text.clone(), b.words.clone(), None, None, Some(b_end), None);
-        return LineParts { backing: Some(backing), centered: true, ..untouched() };
+        return LineParts { backing: Some(backing), ..untouched() };
     }
     if !text.chars().any(is_open) {
         return untouched();
@@ -482,7 +480,7 @@ pub(crate) fn split_line(line: &LyricLine, end: f64) -> LineParts {
     let lead_line = LyricLine::new(line.id, line.time, lead, lead_words, line.agent.clone(), None, line.end, None);
     let backing_line = LyricLine::new(line.id, b_time, backing, backing_words, line.agent.clone(), None, Some(b_end), None);
     let ruby = rebase(line, &origin);
-    LineParts { lead: lead_line, backing: Some(backing_line), centered: false, ruby, origin }
+    LineParts { lead: lead_line, backing: Some(backing_line), ruby, origin }
 }
 
 // how open a backing vocal line is from 0 to 1, opening 0.35s ahead and lingering 0.6s after
@@ -536,11 +534,12 @@ impl InterludeState {
             self.last_progress = progress;
         }
 
-        let mut busy = active;
+        let mut busy = active && animate;
         // height opens on a non-bouncy low-stiffness spring and closes on the 950ms recenter curve
         if !animate {
             self.height = if active { 1.0 } else { 0.0 };
             self.height_spring = Spring::at(self.height);
+            self.close_start_height = 0.0;
         } else if active {
             self.height_spring.step(1.0, INTERLUDE_OPEN_STIFFNESS, 1.0, dt);
             self.height = self.height_spring.x.clamp(0.0, 1.0);
@@ -578,7 +577,9 @@ impl InterludeState {
         for k in 0..3 {
             // staggered bouncy spring pop on open, smooth shrink on close
             let pop = if !animate {
-                if active { 1.0 } else { 0.0 }
+                let rest = if active { 1.0 } else { 0.0 };
+                self.dot_pops[k] = Spring::at(rest);
+                rest
             } else if active {
                 let elapsed = ui_time - self.active_since;
                 let target = if elapsed >= k as f32 * DOT_STAGGER_SECS { 1.0 } else { 0.0 };
@@ -603,7 +604,7 @@ impl InterludeState {
                 self.dot_lit_at[k] = Some(ui_time);
             }
             let flare = self.dot_lit_at[k].map_or(0.0, |t0| (-(ui_time - t0).max(0.0) / DOT_FLARE_DECAY).exp());
-            let glow = (flare * 0.55 + finale).min(1.0) * pop;
+            let glow = if animate { (flare * 0.55 + finale).min(1.0) * pop } else { 0.0 };
 
             scales[k] = pop * (0.82 + 0.18 * fill);
             alphas[k] = (0.30 + 0.70 * fill) * pop.min(1.0);
@@ -641,6 +642,29 @@ mod tests {
         };
         assert_eq!(parts("Hold on (hold on)"), ("Hold on".to_string(), Some("hold on".to_string())));
         assert_eq!(parts("Solo line"), ("Solo line".to_string(), None));
+    }
+
+    #[test]
+    fn paused_interlude_dots_stay_still_until_playback_resumes() {
+        let mut state = InterludeState::default();
+        let first = state.step(true, 0.6, 1.0, 0.016, false);
+        let later = state.step(true, 0.6, 10.0, 0.016, false);
+
+        assert!(!first.busy && !later.busy);
+        assert_eq!(first.height_frac, 1.0);
+        assert_eq!(first.height_frac, later.height_frac);
+        assert_eq!(first.scales, later.scales);
+        assert_eq!(first.alphas, later.alphas);
+        assert_eq!(first.bob_y, later.bob_y);
+        assert_eq!(first.glows, later.glows);
+
+        let resumed = state.step(true, 0.6, 10.1, 0.016, true);
+        assert!(resumed.busy);
+        assert_ne!(resumed.bob_y, later.bob_y);
+
+        let outside_gap = state.step(false, 1.0, 11.0, 0.016, false);
+        assert_eq!(outside_gap.height_frac, 0.0);
+        assert!(!outside_gap.busy);
     }
 
     #[test]

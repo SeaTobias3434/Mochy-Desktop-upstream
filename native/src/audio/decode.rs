@@ -1,13 +1,16 @@
 // one long-lived thread that turns the current song into samples at the speaker's rate, fades into the next one, and keeps the ring topped up
 
+use super::crossmix::{self, Plan};
+use super::crossmix_fx::MixEffects;
+use super::stretch::Stretch;
 use super::stream::{Reader, StreamBuffer};
-use super::Shared;
+use super::{QueuedSong, Shared, Song, VocalLines};
 use rtrb::Producer;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
 use std::f32::consts::FRAC_PI_2;
-use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
@@ -24,12 +27,16 @@ const CHUNK: usize = 1024;
 
 // the next song only opens once this much of it has arrived, so opening it never stalls the one still playing
 const NEXT_READY_BYTES: usize = 192 * 1024;
+const CROSSMIX_WINDOW_SECS: f64 = 30.0;
+const CROSSMIX_HEAD_SECS: f64 = 150.0;
+static ANALYZING_TRANSITION: AtomicBool = AtomicBool::new(false);
 
-pub(crate) enum Command {
-    Load { buffer: Arc<StreamBuffer>, gain: f32, duration: f64, position: f64, generation: u64 },
+pub(super) enum Command {
+    Load { song: Song, position: f64, generation: u64 },
     // the song to fade into (or follow with no gap) once this one nears its end
-    Queue { buffer: Arc<StreamBuffer>, gain: f32, duration: f64 },
+    Queue(QueuedSong),
     Unqueue,
+    Vocals { source: Arc<StreamBuffer>, vocals: VocalLines },
     Seek(f64, Option<Sender<bool>>),
     Stop,
 }
@@ -56,23 +63,158 @@ struct Track {
     duration: f64,
     // output frames made from it so far, which says where in the song the decoder is
     frames: u64,
+    carry: Vec<f32>,
+    release: Option<TempoRelease>,
+    vocals: VocalLines,
+    tail: Option<MixEffects>,
 }
 
-// a song waiting its turn, not opened yet
-struct Queued {
-    buffer: Arc<StreamBuffer>,
-    gain: f32,
-    duration: f64,
+struct TempoRelease {
+    stretch: Stretch,
+    speed: f64,
+    frames: usize,
+    extra: f64,
+}
+
+impl Track {
+    fn release_tempo(&mut self, rate: u32) -> Option<Vec<f32>> {
+        let mut release = self.release.take()?;
+        let total = rate as usize;
+        let hop = (total / 50).min(total - release.frames);
+        let midpoint = (release.frames as f64 + hop as f64 / 2.0) / total as f64;
+        let speed = 1.0 + (release.speed - 1.0) * (1.0 - midpoint);
+        release.stretch.set_speed(speed);
+        let stereo = self.next_stereo(Some(&mut release.stretch), hop)?;
+        let frames = stereo.len() / 2;
+        let extra = release.extra + (speed - 1.0) * frames as f64;
+        self.frames += frames as u64 + (extra.round() - release.extra.round()) as u64;
+        release.extra = extra;
+        release.frames += frames;
+        if release.frames < total {
+            self.release = Some(release);
+        } else {
+            self.carry = release.stretch.finish();
+        }
+        Some(stereo)
+    }
+
+    fn read(&mut self) -> Option<Vec<f32>> {
+        if self.carry.is_empty() {
+            self.session.next_stereo()
+        } else {
+            Some(std::mem::take(&mut self.carry))
+        }
+    }
+
+    fn next_stereo(&mut self, stretch: Option<&mut Stretch>, limit: usize) -> Option<Vec<f32>> {
+        let mut stereo = match stretch {
+            Some(stretch) => stretch.render(limit, || self.read())?,
+            None => self.read()?,
+        };
+        self.condition_stereo(&mut stereo);
+        Some(stereo)
+    }
+
+    fn condition_stereo(&mut self, stereo: &mut [f32]) {
+        scale(stereo, self.gain);
+        if let Some(tail) = self.tail.take() {
+            self.tail = tail.tail(stereo);
+        }
+    }
 }
 
 // two songs overlapping, the outgoing one fading down while the next one comes up
 struct Fade {
     next: Track,
+    effects: Option<MixEffects>,
+    out_stretch: Option<Stretch>,
+    in_stretch: Option<Stretch>,
+    incoming_speed: f64,
+    outgoing_speed: f64,
     done: u64,
     total: u64,
     out: Vec<f32>,
     inc: Vec<f32>,
     out_ended: bool,
+    incoming_delay: u64,
+    same_album: bool,
+}
+
+#[derive(Default)]
+enum CrossmixAnalysis {
+    #[default]
+    Waiting,
+    Running { automatic: bool, result: Receiver<Option<AnalyzedPair>> },
+    Complete { automatic: bool, pair: Option<AnalyzedPair>, plan: Option<(f64, crossmix::Options, Option<Plan>)> },
+}
+
+struct AnalyzedPair {
+    tail: crossmix::Analysis,
+    start: f64,
+    head: crossmix::Analysis,
+}
+
+impl CrossmixAnalysis {
+    fn for_pair(&mut self, current: &Track, next: &Song, limit: f64, automatic: bool, options: crossmix::Options) -> Option<Plan> {
+        if matches!(self, Self::Running { automatic: analyzed, .. } | Self::Complete { automatic: analyzed, .. } if *analyzed != automatic) {
+            *self = Self::Waiting;
+        }
+        if let Self::Running { result, .. } = self {
+            let pair = match result.try_recv() {
+                Ok(pair) => pair,
+                Err(TryRecvError::Empty) => return None,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            *self = Self::Complete { automatic, pair, plan: None };
+        }
+        match self {
+            Self::Complete { pair, plan, .. } => {
+                if let Some((_, _, cached)) = plan.filter(|(analyzed, previous, _)| *analyzed == limit && *previous == options) {
+                    return cached;
+                }
+                let computed = pair.as_ref().and_then(|pair| {
+                    if automatic {
+                        crossmix::plan_automatic(&pair.tail, &pair.head, current.duration, limit, &current.vocals, &next.vocals, options)
+                    } else {
+                        crossmix::plan(&pair.tail, pair.start, &pair.head, current.duration, limit.min(16.0 * options.scale()), &current.vocals, &next.vocals, options)
+                    }
+                });
+                *plan = Some((limit, options, computed));
+                return computed;
+            }
+            _ => {}
+        }
+        if current.buffer.is_complete() && next.source.is_complete()
+            && ANALYZING_TRANSITION.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        {
+            let out = current.buffer.clone();
+            let incoming = next.source.clone();
+            let end = current.duration;
+            let (send, result) = mpsc::channel();
+            let worker = std::thread::Builder::new().name("mochy-crossmix".into()).spawn(move || {
+                struct ReleaseWorker;
+                impl Drop for ReleaseWorker {
+                    fn drop(&mut self) { ANALYZING_TRANSITION.store(false, Ordering::Release); }
+                }
+                let _guard = ReleaseWorker;
+                let (start, out_limit, in_limit) = if automatic {
+                    (0.0, crossmix::AUTO_TRACK_SECONDS, CROSSMIX_HEAD_SECS)
+                } else {
+                    ((end - CROSSMIX_WINDOW_SECS).max(0.0), CROSSMIX_WINDOW_SECS, CROSSMIX_WINDOW_SECS)
+                };
+                let pair = envelope(out, start, out_limit, automatic).and_then(|tail|
+                    envelope(incoming, 0.0, in_limit, automatic).map(|head| AnalyzedPair { tail, start, head }));
+                let _ = send.send(pair);
+            });
+            if worker.is_ok() {
+                *self = Self::Running { automatic, result };
+            } else {
+                ANALYZING_TRANSITION.store(false, Ordering::Release);
+                *self = Self::Complete { automatic, pair: None, plan: None };
+            }
+        }
+        None
+    }
 }
 
 struct Decoder {
@@ -80,15 +222,16 @@ struct Decoder {
     rate: u32,
     channels: usize,
     current: Option<Track>,
-    queued: Option<Queued>,
+    queued: Option<QueuedSong>,
     fade: Option<Fade>,
+    crossmix: CrossmixAnalysis,
     // samples ready for the ring, and the frames written into it so far
     ready: Vec<f32>,
     written: u64,
 }
 
-pub(crate) fn run(commands: Receiver<Command>, mut ring: Producer<f32>, shared: Arc<Shared>, out_rate: u32, out_channels: usize) {
-    let mut d = Decoder { shared, rate: out_rate, channels: out_channels, current: None, queued: None, fade: None, ready: Vec::new(), written: 0 };
+pub(super) fn run(commands: Receiver<Command>, mut ring: Producer<f32>, shared: Arc<Shared>, out_rate: u32, out_channels: usize) {
+    let mut d = Decoder { shared, rate: out_rate, channels: out_channels, current: None, queued: None, fade: None, crossmix: CrossmixAnalysis::default(), ready: Vec::new(), written: 0 };
     loop {
         // when idle it sleeps until told to do something, and when busy it only glances at the mailbox between chunks
         let command = if d.current.is_none() && d.ready.is_empty() {
@@ -113,7 +256,12 @@ pub(crate) fn run(commands: Receiver<Command>, mut ring: Producer<f32>, shared: 
             let fits = (ring.slots() / d.channels) * d.channels;
             let n = fits.min(d.ready.len());
             if n == 0 {
-                std::thread::sleep(Duration::from_millis(5));
+                // A full ring holds half a second. Batch refills while still servicing commands immediately.
+                match commands.recv_timeout(Duration::from_millis(40)) {
+                    Ok(command) => d.obey(command),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
                 continue;
             }
             if let Ok(chunk) = ring.write_chunk_uninit(n) {
@@ -129,10 +277,12 @@ pub(crate) fn run(commands: Receiver<Command>, mut ring: Producer<f32>, shared: 
 impl Decoder {
     fn obey(&mut self, command: Command) {
         match command {
-            Command::Load { buffer, gain, duration, position, generation } => {
+            Command::Load { song, position, generation } => {
+                let Song { source: buffer, duration, gain, vocals } = song;
                 self.ready.clear();
                 self.fade = None;
                 self.queued = None;
+                self.crossmix = CrossmixAnalysis::Waiting;
                 self.current = None;
                 self.flush(0.0);
                 self.shared.decoded_all.store(false, Ordering::Release);
@@ -152,7 +302,7 @@ impl Decoder {
                             *slot = session.meta.clone();
                         }
                         self.shared.loaded_generation.store(generation, Ordering::Release);
-                        Some(Track { session, buffer, gain, duration, frames: (position * self.rate as f64) as u64 })
+                        Some(Track { session, buffer, gain, duration, frames: (position * self.rate as f64) as u64, carry: Vec::new(), release: None, vocals, tail: None })
                     }
                     // a song skipped while it was still opening goes quietly, or its error would land on the next one
                     Err(e) => {
@@ -163,14 +313,30 @@ impl Decoder {
                     }
                 };
             }
-            Command::Queue { buffer, gain, duration } => {
+            Command::Queue(next) => {
                 if self.fade.is_none() {
-                    self.queued = Some(Queued { buffer, gain, duration });
+                    self.queued = Some(next);
+                    self.crossmix = CrossmixAnalysis::Waiting;
                 }
             }
             Command::Unqueue => {
                 if self.fade.is_none() {
                     self.queued = None;
+                    self.crossmix = CrossmixAnalysis::Waiting;
+                }
+            }
+            Command::Vocals { source, vocals } => {
+                if let Some(track) = self.current.as_mut().filter(|track| Arc::ptr_eq(&track.buffer, &source)) {
+                    track.vocals = vocals.clone();
+                }
+                if let Some(fade) = self.fade.as_mut().filter(|fade| Arc::ptr_eq(&fade.next.buffer, &source)) {
+                    fade.next.vocals = vocals.clone();
+                }
+                if let Some(next) = self.queued.as_mut().filter(|next| Arc::ptr_eq(&next.song.source, &source)) {
+                    next.song.vocals = vocals;
+                }
+                if let CrossmixAnalysis::Complete { plan, .. } = &mut self.crossmix {
+                    *plan = None;
                 }
             }
             Command::Seek(seconds, result) => {
@@ -178,14 +344,26 @@ impl Decoder {
                 if self.shared.switch_at.swap(u64::MAX, Ordering::AcqRel) != u64::MAX {
                     self.shared.switched.store(true, Ordering::Release);
                 }
-                // a fade in progress is called off, and the next song goes back to waiting
+                // The handoff owns the incoming track from the first mixed frame.
                 if let Some(fade) = self.fade.take() {
-                    self.queued = Some(Queued { buffer: fade.next.buffer, gain: fade.next.gain, duration: fade.next.duration });
+                    if fade.done < fade.incoming_delay {
+                        let next = fade.next;
+                        let song = Song { source: next.buffer, duration: next.duration, gain: next.gain, vocals: next.vocals };
+                        self.queued = Some(QueuedSong { song, same_album: fade.same_album });
+                    } else {
+                        if let Ok(mut slot) = self.shared.decoded.lock() {
+                            *slot = fade.next.session.meta.clone();
+                        }
+                        self.current = Some(fade.next);
+                    }
                 }
                 let mut positioned = false;
                 if let Some(track) = &mut self.current {
                     self.ready.clear();
                     if track.session.seek(seconds) {
+                        track.carry.clear();
+                        track.release = None;
+                        track.tail = None;
                         track.frames = (seconds * self.rate as f64) as u64;
                         self.flush(seconds);
                         self.shared.decoded_all.store(false, Ordering::Release);
@@ -200,6 +378,7 @@ impl Decoder {
             Command::Stop => {
                 self.current = None;
                 self.queued = None;
+                self.crossmix = CrossmixAnalysis::Waiting;
                 self.fade = None;
                 self.ready.clear();
                 self.flush(0.0);
@@ -226,32 +405,110 @@ impl Decoder {
         self.written + (self.ready.len() / self.channels) as u64
     }
 
-    fn fade_secs(&self) -> f64 {
-        self.shared.crossfade_ms.load(Ordering::Acquire) as f64 / 1000.0
-    }
-
     fn produce(&mut self) {
         if self.fade.is_some() {
             self.produce_fade();
             return;
         }
+        if let Some(stereo) = self.current.as_mut().and_then(|track| track.release_tempo(self.rate)) {
+            spread(&stereo, self.channels, &mut self.ready);
+            return;
+        }
         let Some(track) = &self.current else { return };
         // close enough to the end with the next song in hand, so start fading
-        let fade = self.fade_secs();
+        let same_album = self.queued.as_ref().is_some_and(|next| next.same_album);
+        let (mut fade, crossmix) = self.shared.transition();
+        let options = crossmix::Options::unpack(self.shared.crossmix_options.load(Ordering::Acquire));
+        let automatic = crossmix && self.shared.crossmix_style().is_none();
+        let protect_album = same_album && self.shared.keep_gapless_albums.load(Ordering::Acquire);
+        let mut plan = None;
+        if crossmix && fade > 0.0 {
+            fade = fade.min(track.duration * 0.49);
+            if let Some(next) = &self.queued {
+                if next.song.duration > 0.0 {
+                    fade = fade.min(next.song.duration * 0.49);
+                }
+                if fade >= 1.0 {
+                    plan = self.crossmix.for_pair(track, &next.song, fade, automatic, options);
+                }
+            }
+        }
+        if crossmix && plan.is_none() {
+            let cap = if automatic { crossmix::AUTO_UNMATCHED_SECONDS } else { 16.0 };
+            fade = fade.min(cap * options.scale());
+        }
+        if protect_album && (!crossmix || plan.is_none_or(|p| p.seamless)) {
+            fade = 0.0;
+            plan = None;
+        }
         let at = track.frames as f64 / self.rate as f64;
-        let due = fade > 0.05 && track.duration > fade * 2.0 && at >= track.duration - fade;
-        if due && self.queued.as_ref().is_some_and(|q| q.buffer.has_enough(NEXT_READY_BYTES)) {
-            if let Some(next) = self.open_queued() {
-                let total = (fade * self.rate as f64) as u64;
-                self.mark_switch();
-                self.fade = Some(Fade { next, done: 0, total: total.max(1), out: Vec::new(), inc: Vec::new(), out_ended: false });
+        let (start, length, incoming_start, planned_out_speed) = match plan {
+            Some(p) => (p.start, p.seconds, p.incoming_start, p.outgoing_speed),
+            None => {
+                let speed = f64::from(f32::from_bits(self.shared.playback_rate.load(Ordering::Relaxed)));
+                let length = if crossmix { fade } else { fade * speed };
+                (track.duration - length, length, 0.0, 1.0)
+            }
+        };
+        let remaining_media = (start + length * planned_out_speed - at).min(length * planned_out_speed);
+        let remaining = remaining_media / planned_out_speed;
+        let due = length > 0.05 && start > 0.0 && at >= start && remaining >= 0.35;
+        if due && self.queued.as_ref().is_some_and(|q| q.song.source.has_enough(NEXT_READY_BYTES)) {
+            if let Some(mut next) = self.open_queued() {
+                let mut aligned = plan.is_some_and(|p| p.beat_aligned) && at - start < 0.08;
+                if incoming_start > 0.0 {
+                    if next.session.seek(incoming_start) {
+                        next.frames = (incoming_start * self.rate as f64) as u64;
+                    } else {
+                        aligned = false;
+                    }
+                }
+                let style = self.shared.crossmix_style().or_else(|| plan.map(|p| p.style)).unwrap_or_else(|| options.fallback_style());
+                let (incoming_speed, outgoing_speed) = plan.filter(|_| aligned)
+                    .map_or((1.0, 1.0), |p| (p.incoming_speed, p.outgoing_speed));
+                let remaining = (remaining_media / outgoing_speed).min(length);
+                let dry_frames = ((remaining * self.rate as f64) as u64).max(1);
+                let beat_seconds = plan.map_or(remaining / 8.0, |p| p.beat_seconds).max(0.15);
+                let incoming_delay = if crossmix && style.enters_at_end() { dry_frames } else { 0 };
+                let release = if incoming_delay > 0 { (beat_seconds * 2.0 * self.rate as f64) as u64 } else { 0 };
+                let total = dry_frames + release;
+                let voice_yield = plan.map_or(0.0, |p| p.voice_yield);
+                if incoming_delay == 0 {
+                    self.mark_switch(next.frames, total, incoming_speed);
+                }
+                if crossmix {
+                    crate::diag::log(&format!("CrossMix: {remaining:.2} s, beat aligned: {aligned}, {style:?}, tempo {outgoing_speed:.3}→{incoming_speed:.3}, voice yield: {voice_yield:.2}, cue: {:.2} s, planned: {length:.3} s",
+                        next.frames as f64 / self.rate as f64));
+                }
+                self.fade = Some(Fade {
+                    next, effects: crossmix.then(|| MixEffects::new(style, self.rate, dry_frames, total, beat_seconds, voice_yield)), done: 0,
+                    in_stretch: Stretch::new(self.rate, incoming_speed),
+                    out_stretch: Stretch::new(self.rate, outgoing_speed),
+                    incoming_speed, outgoing_speed, total, out: Vec::new(), inc: Vec::new(), out_ended: false,
+                    incoming_delay, same_album,
+                });
                 return;
             }
         }
+        let boundary = plan.filter(|_| automatic && at < start)
+            .filter(|_| self.queued.as_ref().is_some_and(|next| next.song.source.has_enough(NEXT_READY_BYTES)))
+            .map(|_| (start * f64::from(self.rate)).ceil() as u64);
         let Some(track) = &mut self.current else { return };
-        match track.session.next_stereo() {
+        match track.read() {
             Some(mut stereo) => {
-                scale(&mut stereo, track.gain);
+                #[cfg(test)]
+                if self.shared.base_ms.load(Ordering::Acquire) > 0 {
+                    let mut slot = self.shared.resumed_pcm.lock().unwrap();
+                    let (_, data) = slot.get_or_insert_with(|| (self.rate, Vec::new()));
+                    data.extend(stereo.iter().step_by(2).take(24000 - data.len()).copied());
+                }
+                if let Some(boundary) = boundary {
+                    let frames = boundary.saturating_sub(track.frames);
+                    if frames > 0 && frames < (stereo.len() / 2) as u64 {
+                        track.carry = stereo.split_off(frames as usize * 2);
+                    }
+                }
+                track.condition_stereo(&mut stereo);
                 track.frames += (stereo.len() / 2) as u64;
                 spread(&stereo, self.channels, &mut self.ready);
             }
@@ -274,7 +531,7 @@ impl Decoder {
                 if let Ok(mut slot) = self.shared.decoded.lock() {
                     *slot = next.session.meta.clone();
                 }
-                self.mark_switch();
+                self.mark_switch(0, 0, 1.0);
                 self.current = Some(next);
                 return;
             }
@@ -284,20 +541,28 @@ impl Decoder {
     }
 
     fn open_queued(&mut self) -> Option<Track> {
-        let q = self.queued.take()?;
-        match open(q.buffer.clone(), self.rate) {
-            Ok(session) => Some(Track { session, buffer: q.buffer, gain: q.gain, duration: q.duration, frames: 0 }),
+        let song = self.queued.take()?.song;
+        self.crossmix = CrossmixAnalysis::Waiting;
+        match open(song.source.clone(), self.rate) {
+            Ok(session) => Some(Track { session, buffer: song.source, gain: song.gain, duration: song.duration, frames: 0, carry: Vec::new(), release: None, vocals: song.vocals, tail: None }),
             Err(_) => None,
         }
     }
 
     // the speaker counts the next song from here on
-    fn mark_switch(&self) {
+    fn mark_switch(&self, start_frame: u64, length: u64, speed: f64) {
+        let millis = (start_frame as f64 * 1000.0 / f64::from(self.rate)).round() as u64;
+        self.shared.switch_base_ms.store(millis, Ordering::Relaxed);
+        let tempo = (length << 32) | ((speed - 1.0) * 1_000_000.0).round() as u64;
+        self.shared.switch_tempo.store(tempo, Ordering::Relaxed);
         self.shared.switch_at.store(self.produced(), Ordering::Release);
     }
 
     // both songs, mixed on equal-power curves, one chunk at a time
     fn produce_fade(&mut self) {
+        if let Some(fade) = self.fade.as_ref().filter(|fade| fade.incoming_delay > 0 && fade.done == fade.incoming_delay) {
+            self.mark_switch(fade.next.frames, fade.total - fade.incoming_delay, fade.incoming_speed);
+        }
         let Some(fade) = &mut self.fade else { return };
         let Some(cur) = &mut self.current else {
             // nothing to fade from any more, the next song simply carries on
@@ -306,50 +571,68 @@ impl Decoder {
             }
             return;
         };
-        let want = CHUNK * 2;
+        let waiting = fade.done < fade.incoming_delay;
+        let end = if waiting { fade.incoming_delay } else { fade.total };
+        let want = (end - fade.done).min(CHUNK as u64) as usize * 2;
         while fade.out.len() < want && !fade.out_ended {
-            match cur.session.next_stereo() {
-                Some(mut s) => {
-                    scale(&mut s, cur.gain);
-                    fade.out.extend_from_slice(&s);
-                }
+            match cur.next_stereo(fade.out_stretch.as_mut(), (want - fade.out.len()) / 2) {
+                Some(s) => fade.out.extend_from_slice(&s),
                 None => fade.out_ended = true,
             }
         }
         let mut next_ended = false;
-        while fade.inc.len() < want {
-            match fade.next.session.next_stereo() {
-                Some(mut s) => {
-                    scale(&mut s, fade.next.gain);
-                    fade.inc.extend_from_slice(&s);
-                }
+        while !waiting && fade.inc.len() < want {
+            match fade.next.next_stereo(fade.in_stretch.as_mut(), (want - fade.inc.len()) / 2) {
+                Some(s) => fade.inc.extend_from_slice(&s),
                 None => {
                     next_ended = true;
                     break;
                 }
             }
         }
-        let frames = if fade.out_ended { fade.inc.len() / 2 } else { (fade.out.len() / 2).min(fade.inc.len() / 2) };
+        let available_out = if fade.out_ended { want } else { fade.out.len() };
+        let paired = if waiting { available_out } else { available_out.min(fade.inc.len()) };
+        let frames = paired.min(want) / 2;
         let mut mixed = Vec::with_capacity(frames * 2);
         for k in 0..frames {
-            let t = ((fade.done + k as u64) as f32 / fade.total as f32).min(1.0);
-            let (down, up) = ((t * FRAC_PI_2).cos(), (t * FRAC_PI_2).sin());
-            let a = |i: usize| fade.out.get(i).copied().unwrap_or(0.0);
-            mixed.push(a(k * 2) * down + fade.inc[k * 2] * up);
-            mixed.push(a(k * 2 + 1) * down + fade.inc[k * 2 + 1] * up);
+            let frame = fade.done + k as u64;
+            let a = [fade.out.get(k * 2).copied().unwrap_or(0.0), fade.out.get(k * 2 + 1).copied().unwrap_or(0.0)];
+            let b = if waiting { [0.0; 2] } else { [fade.inc[k * 2], fade.inc[k * 2 + 1]] };
+            let result = if let Some(effects) = &mut fade.effects {
+                effects.mix(a, b)
+            } else {
+                let angle = frame as f32 / fade.total as f32 * FRAC_PI_2;
+                let (up, down) = angle.sin_cos();
+                [a[0] * down + b[0] * up, a[1] * down + b[1] * up]
+            };
+            mixed.extend_from_slice(&result);
         }
         fade.out.drain(..(frames * 2).min(fade.out.len()));
-        fade.inc.drain(..frames * 2);
+        if !waiting {
+            fade.inc.drain(..frames * 2);
+        }
+        let media_delta = |speed: f64| {
+            (((fade.done + frames as u64) as f64 * speed).round() - (fade.done as f64 * speed).round()) as u64
+        };
+        if !waiting {
+            fade.next.frames += media_delta(fade.incoming_speed);
+        }
+        cur.frames += media_delta(fade.outgoing_speed);
         fade.done += frames as u64;
-        fade.next.frames += frames as u64;
-        cur.frames += frames as u64;
         spread(&mixed, self.channels, &mut self.ready);
-        let over = fade.done >= fade.total || (fade.out_ended && fade.out.is_empty()) || next_ended;
+        let over = fade.done >= fade.total || next_ended;
         if over {
-            if let Some(f) = self.fade.take() {
-                let mut rest = f.inc;
-                if !rest.is_empty() {
-                    spread(&std::mem::take(&mut rest), self.channels, &mut self.ready);
+            if let Some(mut f) = self.fade.take() {
+                f.next.tail = f.effects;
+                if let Some(stretch) = f.in_stretch {
+                    f.next.release = Some(TempoRelease { stretch, speed: f.incoming_speed, frames: 0, extra: 0.0 });
+                }
+                if !f.inc.is_empty() {
+                    if let Some(tail) = f.next.tail.take() {
+                        f.next.tail = tail.tail(&mut f.inc);
+                    }
+                    f.next.frames += (f.inc.len() / 2) as u64;
+                    spread(&f.inc, self.channels, &mut self.ready);
                 }
                 if let Ok(mut slot) = self.shared.decoded.lock() {
                     *slot = f.next.session.meta.clone();
@@ -358,6 +641,39 @@ impl Decoder {
             }
         }
     }
+}
+
+fn envelope(buffer: Arc<StreamBuffer>, start: f64, limit: f64, automatic: bool) -> Option<crossmix::Analysis> {
+    let mut session = open_with_rate(buffer, (!automatic).then_some(crossmix::ANALYSIS_RATE)).ok()?;
+    if start > 0.0 && !session.seek(start) {
+        return None;
+    }
+    let max_samples = (limit * f64::from(crossmix::ANALYSIS_RATE)) as usize;
+    let mut mono = Vec::new();
+    let step = f64::from(session.meta.sample_rate.unwrap_or(44_100)) / f64::from(crossmix::ANALYSIS_RATE);
+    let mut previous = 0.0;
+    let mut position = 0.0;
+    while let Some(samples) = session.next_stereo() {
+        if automatic {
+            for frame in samples.chunks_exact(2) {
+                let pcm16 = |value: f32| (value * 32_768.0).round().clamp(-32_768.0, 32_767.0);
+                let sample = (pcm16(frame[0]) + pcm16(frame[1])) / 65_536.0;
+                while position <= 1.0 {
+                    mono.push(previous + (sample - previous) * position as f32);
+                    position += step;
+                }
+                position -= 1.0;
+                previous = sample;
+            }
+        } else {
+            mono.extend(samples.chunks_exact(2).map(|frame| (frame[0] + frame[1]) * 0.5));
+        }
+        if mono.len() >= max_samples {
+            mono.truncate(max_samples);
+            break;
+        }
+    }
+    if automatic { crossmix::analyze_automatic(&mono) } else { crossmix::analyze(&mono) }
 }
 
 fn scale(stereo: &mut [f32], gain: f32) {
@@ -384,6 +700,10 @@ pub(super) fn verify(buffer: Arc<StreamBuffer>) -> Result<(), String> {
 }
 
 fn open(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
+    open_with_rate(buffer, Some(out_rate))
+}
+
+fn open_with_rate(buffer: Arc<StreamBuffer>, requested_rate: Option<u32>) -> Result<Session, String> {
     let failed = buffer.clone();
     let source = MediaSourceStream::new(Box::new(Reader::new(buffer)), MediaSourceStreamOptions::default());
     let mut hint = Hint::new();
@@ -402,6 +722,7 @@ fn open(buffer: Arc<StreamBuffer>, out_rate: u32) -> Result<Session, String> {
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|_| "This song comes in a format the app can't play yet.".to_string())?;
     let in_rate = params.sample_rate.unwrap_or(44_100);
+    let out_rate = requested_rate.unwrap_or(in_rate);
     let channels = params.channels.as_ref().map(|c| c.count()).filter(|&n| n > 0);
     let meta = super::DecodedMeta {
         codec: Some(decoder.codec_info().short_name.to_uppercase()),
@@ -514,4 +835,14 @@ fn spread(stereo: &[f32], channels: usize, out: &mut Vec<f32>) {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn reference_pcm(buffer: Arc<StreamBuffer>) -> Vec<i16> {
+    let mut session = open(buffer, 48000).unwrap();
+    let mut pcm = Vec::new();
+    while let Some(chunk) = session.next_stereo() {
+        pcm.extend(chunk.iter().step_by(2).map(|sample| (sample * 32768.0).round() as i16));
+    }
+    pcm
 }

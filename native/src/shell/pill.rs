@@ -42,7 +42,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .no_shrink()
         .radius(corner)
         .clip()
-        .child(art)
+        .child_if(shell.theme.setting("MiniFallback") != Some("false"), || art)
         .child(div().absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).bg(Color::BLACK.with_alpha(breath * (0.3 + 0.25 * pulse))));
 
     let chip_id = id("pill-chip");
@@ -184,7 +184,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 
     let accent = super::module_theme::accent(shell, &url);
     let glass = shell.theme.paint_glass(accent, true);
-    let tint = shell.theme.mini_tint(accent, if glass.is_some() { Color::TRANSPARENT } else { PANEL });
+    let tint = shell.theme.mini_tint(accent, if glass.is_some() { Color::TRANSPARENT } else if super::settings_prefs::bento(&shell.settings) { PANEL } else { Color::hex(0x242427) });
     let entrance = shell.theme.entrance(true, anim);
     let mut bar = row()
         .id(id("pill-body"))
@@ -193,7 +193,7 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .px(14.0)
         .gap(12.0)
         .align_center()
-        .radius(PANEL_RADIUS)
+        .radius(if super::settings_prefs::bento(&shell.settings) { PANEL_RADIUS } else { 34.0 })
         .bg(tint)
         .scale(entrance.scale).opacity(entrance.opacity).offset(entrance.x, entrance.y)
         .stroke(1.0, BORDER_SUBTLE)
@@ -208,6 +208,10 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
 }
 
 fn mode_button<'a>(ui: &mut Ui, me: Id, name: &'static str, size: f32, on: bool, pane: bool) -> El<'a> {
+    tinted_mode_button(ui, me, name, size, on, pane, Color::WHITE)
+}
+
+fn tinted_mode_button<'a>(ui: &mut Ui, me: Id, name: &'static str, size: f32, on: bool, pane: bool, color: Color) -> El<'a> {
     let h = hover(ui, me);
     let press = bounce(ui, me, 1.0, 0.90);
     let lit = if on || pane { 1.0 } else { h };

@@ -54,6 +54,7 @@ pub(crate) struct LyricsLook {
     pub high_bloom: bool,
     pub romanize: bool,
     pub animations: bool,
+    pub playing: bool,
     pub bloom_shader: Option<Rc<RuntimeShader>>,
     // rows fade out softly toward the view's top and bottom instead of running to its edges
     pub edge_fade: bool,
@@ -136,11 +137,14 @@ pub(crate) fn follow(ui: &mut Ui, look: &LyricsLook, state: &LyricsState, sung: 
         let lag = f.lags.get(sung).map_or(0.0, |l| l.0);
         let target = (line.y - lag - view.y + f.drawn_at - view.h * look.follow_at).max(0.0);
         // a far jump snaps, but never while someone is reading elsewhere, and letting go glides back instead
-        let jump = !hands_off && !let_go && (!look.animations || f.line.is_none() || (target - offset).abs() > view.h * 0.8);
+        let jump = !hands_off && !let_go && (!look.animations || f.line.is_none() || (f.line.is_some_and(|prev| prev.abs_diff(sung) > 1) && (target - offset).abs() > view.h * 0.8));
         if f.line != Some(sung) || (target - f.to).abs() > 2.0 || let_go {
-            f.from = if jump { target } else { offset };
+            // Layout changes during the glide should not restart the easing every frame.
+            if jump || let_go || f.line != Some(sung) || now - f.start >= RECENTER_SECS {
+                f.from = if jump { target } else { offset };
+                f.start = now;
+            }
             f.to = target;
-            f.start = now;
             f.line = Some(sung);
             if jump {
                 f.lags.iter_mut().for_each(|l| *l = (0.0, 0.0));
@@ -150,12 +154,14 @@ pub(crate) fn follow(ui: &mut Ui, look: &LyricsLook, state: &LyricsState, sung: 
         if !hands_off {
             let u = if !look.animations { 1.0 } else { ((now - f.start) / RECENTER_SECS).clamp(0.0, 1.0) };
             let v = f.from + (f.to - f.from) * Curve::Recenter.at(u);
-            let moved = v - offset;
+            let requested = v - offset;
             // the chain trail is for stepping a line or two, a long glide back would stretch the rows apart
             let short = (f.to - f.from).abs() < view.h * 0.8;
-            if moved.abs() > 0.01 {
+            if requested.abs() > 0.01 {
                 ui.scroll_to(look.view, v);
-                if look.animations && short {
+                // Only trail actual travel. The last lines can hit the scroll limit.
+                let moved = ui.scroll_offset(look.view) - offset;
+                if look.animations && short && !jump && moved.abs() > 0.01 {
                     // rows below the sung line stay where they were for a moment, so the list follows through like a chain
                     for lag in f.lags.iter_mut().skip(sung + 1).take(STAGGER_ROWS * 2) {
                         lag.0 += moved;
@@ -201,7 +207,7 @@ pub(crate) fn view<'a>(ui: &mut Ui, state: &'a LyricsState, sung: Option<usize>,
         LyricsState::Found(found) => found,
     };
     let lines: Vec<&'a LyricLine> = visible(&found.lines).collect();
-    let (parts, mirrored) = split_lines(ui, look, found, &lines);
+    let parts = split_lines(ui, look, found, &lines);
     let lags: Vec<f32> = ui.memory::<Follow>(follow_id(look)).lags.iter().map(|l| l.0).collect();
     let lag = |i: usize| lags.get(i).copied().unwrap_or(0.0);
     let size = look.size;
@@ -224,14 +230,13 @@ pub(crate) fn view<'a>(ui: &mut Ui, state: &'a LyricsState, sung: Option<usize>,
         }
     };
     let plain_line = |i: usize, line: &'a LyricLine| -> El<'a> {
-        let side = side_of(line, mirrored);
         let shown = lead_of(i, line);
         if let Some(rd) = readings_for(&parts[i], size, look.romanize) {
-            return read_line(shown, roomy(words(), &rd).align(side), rd);
+            return read_line(shown, roomy(words(), &rd).align(Align::Left), rd);
         }
-        let base = text(shown, words().align(side));
+        let base = text(shown, words().align(Align::Left));
         match roman_text(line) {
-            Some(r) => col().w_full().child(base).child(text_raw(r, font(r_size, Color::WHITE.with_alpha(0.56)).line_height(1.28).tracking(-0.01).align(side)).margin(5.0, 0.0, 0.0, 0.0)),
+            Some(r) => col().w_full().child(base).child(text_raw(r, font(r_size, Color::WHITE.with_alpha(0.56)).line_height(1.28).tracking(-0.01).align(Align::Left)).margin(5.0, 0.0, 0.0, 0.0)),
             None => base,
         }
     };
@@ -268,12 +273,12 @@ pub(crate) fn view<'a>(ui: &mut Ui, state: &'a LyricsState, sung: Option<usize>,
     for (i, line) in lines.iter().copied().enumerate() {
         let d = i as i32 - sung as i32;
         let me = line_id(look, i);
-        let side = side_of(line, mirrored);
-        let pivot_x = pivot_of(side);
         let waiting = if d > 0 { drop } else { 0.0 };
         let interlude = interlude_after(ui, look, &lines, i, now);
         let edge = edge_alpha(ui, look, me, d.abs() <= NEAR);
-        let resting = |scale: f32, dy: f32| div().id(me).w_full().scale(scale).pivot(pivot_x, 0.5).offset(0.0, dy).opacity(edge).child(plain_line(i, line));
+        // Match the karaoke column's width even when a short resting line would
+        // shrink to its text. All voices scale from the left edge.
+        let resting = |scale: f32, dy: f32| div().id(me).w_full().scale(scale).pivot(0.0, 0.5).offset(0.0, dy).opacity(edge).child(plain_line(i, line).w_full());
         if d < -NEAR {
             before = before.child(resting(PAST_SCALE, lag(i)));
             any_before = true;
@@ -329,24 +334,23 @@ pub(crate) fn view<'a>(ui: &mut Ui, state: &'a LyricsState, sung: Option<usize>,
             }
             let rd = readings_for(part, size, look.romanize);
             let style = rd.as_ref().map_or_else(words, |rd| roomy(words(), rd));
-            sung_words(lead_text, side, style, frame, scale, look.bloom_shader.clone(), look.high_bloom, true, rd)
+            sung_words(lead_text, style, frame, scale, look.bloom_shader.clone(), look.high_bloom, true, rd)
         } else if let Some(rd) = readings_for(part, size, look.romanize) {
-            read_line(lead_text, roomy(words(), &rd).align(side), rd)
+            read_line(lead_text, roomy(words(), &rd).align(Align::Left), rd)
         } else {
-            text(lead_text, words().align(side))
+            text(lead_text, words().align(Align::Left))
         };
 
         // the backing vocal sits smaller underneath, grows open from nothing as it starts, sweeps like the main line and folds away after
         let backing_el = part.backing.as_ref().filter(|_| backing_pres > 0.01).map(|bl| {
             let b_size = size * BACKING_SCALE;
-            let b_side = if part.centered { Align::Center } else { side };
             let mem = ui.memory::<LineMotion>(sub(me, 6));
             let frame = KaraokeFrame::step(mem, bl, &bl.text, now, word_synced, true, backing_pres, dt, look.animations);
             if mem.busy {
                 ui.keep_moving();
             }
-            let body = sung_words(Cow::Owned(bl.text.clone()), b_side, bold(b_size, Color::WHITE).line_height(1.2), frame, scale, None, false, false, None);
-            let wrap = div().w_full().margin(4.0 * backing_pres, 0.0, 0.0, 0.0).opacity(backing_pres).pivot(pivot_of(b_side), 0.0).child(body);
+            let body = sung_words(Cow::Owned(bl.text.clone()), bold(b_size, Color::WHITE).line_height(1.2), frame, scale, None, false, false, None);
+            let wrap = div().w_full().margin(4.0 * backing_pres, 0.0, 0.0, 0.0).opacity(backing_pres).pivot(0.0, 0.0).child(body);
             // clipped only while it opens or folds, so a swelling word is never cut once it's fully there
             if backing_pres < 0.999 {
                 wrap.max_h(b_size * 1.2 * 3.0 * backing_pres).clip()
@@ -365,14 +369,14 @@ pub(crate) fn view<'a>(ui: &mut Ui, state: &'a LyricsState, sung: Option<usize>,
                 if mem.busy {
                     ui.keep_moving();
                 }
-                sung_words(Cow::Borrowed(r), side, roman_style(), frame, scale, None, false, false, None).margin(5.0, 0.0, 0.0, 0.0).opacity(0.72 + 0.2 * wave_amp)
+                sung_words(Cow::Borrowed(r), roman_style(), frame, scale, None, false, false, None).margin(5.0, 0.0, 0.0, 0.0).opacity(0.72 + 0.2 * wave_amp)
             } else {
-                text_raw(r, font(r_size, Color::WHITE.with_alpha(0.6)).line_height(1.28).tracking(-0.01).align(side)).margin(5.0, 0.0, 0.0, 0.0)
+                text_raw(r, font(r_size, Color::WHITE.with_alpha(0.6)).line_height(1.28).tracking(-0.01).align(Align::Left)).margin(5.0, 0.0, 0.0, 0.0)
             }
         });
         // every line fills the column, so a long line wraps at its edge and a side alignment has room to work
         let content = col().w_full().child(main_body).child_opt(sub_reading).child_opt(backing_el);
-        let mut row = div().id(me).w_full().scale(scale).pivot(pivot_x, 0.5).offset(0.0, y_shift).opacity(alpha * edge).child(content);
+        let mut row = div().id(me).w_full().scale(scale).pivot(0.0, 0.5).offset(0.0, y_shift).opacity(alpha * edge).child(content);
         if blur > 0.05 {
             row = row.layer(Layer::new(Rect::default()).blur(blur));
         }
@@ -396,15 +400,14 @@ fn edge_alpha(ui: &Ui, look: &LyricsLook, me: Id, near: bool) -> f32 {
     (ease((y / EDGE_TOP).clamp(0.0, 1.0)) * ease(((1.0 - y) / EDGE_BOTTOM).clamp(0.0, 1.0))).max(EDGE_FLOOR)
 }
 
-// each line split once per set of lyrics rather than every frame, and whether the song reads right to left
+// each line split once per set of lyrics rather than every frame
 #[derive(Default)]
 struct SplitMemo {
     key: (usize, usize, usize),
     parts: Rc<Vec<LineParts>>,
-    mirrored: bool,
 }
 
-fn split_lines(ui: &mut Ui, look: &LyricsLook, found: &Lyrics, lines: &[&LyricLine]) -> (Rc<Vec<LineParts>>, bool) {
+fn split_lines(ui: &mut Ui, look: &LyricsLook, found: &Lyrics, lines: &[&LyricLine]) -> Rc<Vec<LineParts>> {
     let words: usize = found.lines.iter().map(|l| l.words.len()).sum();
     let key = (found.lines.as_ptr() as usize, lines.len(), words);
     let memo = ui.memory::<SplitMemo>(sub(look.view, 3));
@@ -416,50 +419,12 @@ fn split_lines(ui: &mut Ui, look: &LyricsLook, found: &Lyrics, lines: &[&LyricLi
             .collect();
         memo.key = key;
         memo.parts = Rc::new(parts);
-        memo.mirrored = right_to_left(lines);
     }
-    (memo.parts.clone(), memo.mirrored)
-}
-
-// arabic, hebrew and persian lyrics read from the right edge, so their sides swap, like every other player shows them
-fn right_to_left(lines: &[&LyricLine]) -> bool {
-    let (mut rtl, mut letters) = (0usize, 0usize);
-    for c in lines.iter().take(40).flat_map(|l| l.text.chars()).filter(|c| c.is_alphabetic()) {
-        letters += 1;
-        if matches!(c as u32, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF) {
-            rtl += 1;
-        }
-    }
-    letters > 0 && rtl * 2 > letters
+    memo.parts.clone()
 }
 
 fn credit<'a>(provider: &'a str) -> El<'a> {
     text(crate::i18n::tr(format!("Lyrics from {provider}").into()), font(12.0, TEXT_SECONDARY)).margin(10.0, 0.0, 0.0, 0.0)
-}
-
-// a line's side comes from the lyrics like the phone's alignmentFor, first voice left, a duet's second voice right, everyone in the middle, and right to left songs swap sides
-fn side_of(line: &LyricLine, mirrored: bool) -> Align {
-    let side = if line.is_group_voice {
-        Align::Center
-    } else if line.is_opposite_voice {
-        Align::Right
-    } else {
-        Align::Left
-    };
-    match (mirrored, side) {
-        (true, Align::Left) => Align::Right,
-        (true, Align::Right) => Align::Left,
-        _ => side,
-    }
-}
-
-// lines grow from the edge they're anchored to, so a scaled line never slides off its side
-fn pivot_of(side: Align) -> f32 {
-    match side {
-        Align::Left => 0.0,
-        Align::Center => 0.5,
-        Align::Right => 1.0,
-    }
 }
 
 // a reading's timing, word for word when it has as many words as the line, otherwise following how far the line's own sweep has got
@@ -521,7 +486,6 @@ fn spread(parts: &[String], start: f64, end: f64) -> Vec<LyricWord> {
 #[allow(clippy::too_many_arguments)]
 fn sung_words<'a>(
     lead: Cow<'a, str>,
-    side: Align,
     style: crate::gfx::TextStyle,
     frame: KaraokeFrame,
     row_scale: f32,
@@ -530,7 +494,7 @@ fn sung_words<'a>(
     glow: bool,
     readings: Option<Readings>,
 ) -> El<'a> {
-    let style = style.align(side);
+    let style = style.align(Align::Left);
     let text_owned = lead.to_string();
     text_paint(lead, style, move |p, rect, style| {
         let size = style.size;
@@ -852,7 +816,7 @@ fn dots<'a>(ui: &mut Ui, look: &LyricsLook, me: Id, from: f64, to: f64, now: f64
     let (ui_time, dt) = (ui.time(), ui.dt().clamp(0.0, 0.064));
     let frame = {
         let state = ui.memory::<InterludeState>(me);
-        state.step(active, progress, ui_time, dt, look.animations)
+        state.step(active, progress, ui_time, dt, look.animations && look.playing)
     };
     if frame.busy {
         ui.keep_moving();

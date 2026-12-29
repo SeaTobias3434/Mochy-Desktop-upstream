@@ -41,6 +41,11 @@ pub(super) fn follow(shell: &mut Shell) {
 
 // sets this computer's queue aside, quiets its speaker and asks the phone for news every second
 fn begin(shell: &mut Shell) {
+    #[cfg(windows)]
+    if let Some(panel) = shell.play.youtube.take() {
+        shell.play.seek_on_load = shell.current.as_ref().map(|s| (s.id.clone(), panel.position));
+        shell.stream_meta = None;
+    }
     shell.player.set_paused(true);
     shell.push_player_mirror(true);
     shell.steer = Some(Steer {

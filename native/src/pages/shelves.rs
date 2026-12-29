@@ -96,7 +96,10 @@ pub fn shelf_height(section: &FeedSection, look: Look) -> f32 {
     let body_h = match resolve_kind(section, look) {
         Kind::Videos(_) => 8.0 + VIDEO_H,
         Kind::Collections => 8.0 + COLLECTION_H,
-        Kind::Covers => 8.0 + COVER_ART + COVER_PAD * 2.0 + 8.0 + (13.0f32 * 1.25).ceil() + 2.0 + (11.5f32 * 1.25).ceil(),
+        Kind::Covers => {
+            let lines = if section.items.iter().any(is_liked_card) { 2.0 } else { 1.0 };
+            8.0 + COVER_ART + COVER_PAD * 2.0 + 8.0 + lines * (13.0f32 * 1.25).ceil() + 2.0 + (11.5f32 * 1.25).ceil()
+        }
         Kind::Tracks(songs) | Kind::Ranked(songs) => {
             let rows = songs.len().clamp(1, GRID_ROWS) as f32;
             10.0 + rows * TRACK_ROW + (rows - 1.0) * 6.0
@@ -185,7 +188,7 @@ fn header<'a>(ui: &mut Ui, covers: &mut Covers<'_>, section: &'a FeedSection, in
     let seed = section.thumbnail.as_deref().and_then(|url| covers.get(url, HEADER_COVER, HEADER_COVER));
     let mut titles = col().min_w(0.0);
     if let Some(label) = section.label.as_deref().filter(|l| !l.is_empty()) {
-        titles = titles.child(text_raw(sentence_case(label), font(11.0, TEXT_TERTIARY).lines(1)));
+        titles = titles.child(text_raw(crate::i18n::tr(label.into()), font(12.5, Color::WHITE.with_alpha(0.45)).tracking(-0.02).lines(1)));
     }
     titles = titles.child(text_raw(crate::i18n::tr(section.title.as_str().into()), bold(19.0, TEXT_SECONDARY.lerp(TEXT, 0.65 + 0.35 * h)).line_height(1.2).lines(1)));
     let mut head = row()
@@ -203,6 +206,14 @@ fn header<'a>(ui: &mut Ui, covers: &mut Covers<'_>, section: &'a FeedSection, in
         head = head.id(me).child(icon("chevron", 15.0, TEXT_SECONDARY.lerp(TEXT, h)).margin(0.0, 0.0, 0.0, -2.0));
     }
     head
+}
+
+fn is_liked_card(item: &YTItem) -> bool {
+    matches!(item, YTItem::Playlist(p) if p.id == LOCAL_LIKED_ID)
+}
+
+fn card_title(item: &YTItem) -> &str {
+    if is_liked_card(item) { crate::i18n::tr_str("Liked songs") } else { item.title() }
 }
 
 // resolves local playlists and liked songs to their real artwork so home cards match the library tab
@@ -262,7 +273,7 @@ fn cover_card<'a>(ui: &mut Ui, covers: &mut Covers<'_>, item: &'a YTItem, shelf:
             words
                 .margin(8.0, 0.0, 0.0, 0.0)
                 .min_w(0.0)
-                .child(text_raw(item.title(), font(13.0, TEXT).lines(1)))
+                .child(text_raw(card_title(item), font(13.0, TEXT).lines(if is_liked_card(item) { 2 } else { 1 })))
                 .child(text(subtitle(item), font(11.5, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)),
         )
 }
@@ -354,7 +365,7 @@ fn collection_card<'a>(ui: &mut Ui, covers: &mut Covers<'_>, item: &'a YTItem, s
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .child(text_raw(item.title(), bold(14.0, TEXT).line_height(1.2).lines(2)))
+                .child(text_raw(card_title(item), bold(14.0, TEXT).line_height(1.2).lines(2)))
                 .child(text(subtitle(item), font(11.5, TEXT_SECONDARY).lines(1)).margin(2.0, 0.0, 0.0, 0.0)),
         )
         .child(icon("chevron", 14.0, TEXT_SECONDARY));

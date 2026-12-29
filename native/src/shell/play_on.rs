@@ -80,8 +80,13 @@ pub(super) fn clicks(shell: &mut Shell, ui: &Ui) {
 
 // what plays here moves over from the same spot in the same song, and the player steers that device from then on
 fn hand_over(shell: &mut Shell, device: &DeviceView) {
-    let songs = if shell.current.is_some() { shell.queue.clone() } else { Vec::new() };
-    shell.backend.link_hand_over(device.id.clone(), songs, shell.index, shell.position(), !shell.playing());
+    let mut playback = super::remote::build_mirror(shell);
+    if playback.song.is_none() {
+        playback.queue.clear();
+    }
+    playback.position = shell.position();
+    playback.playing = shell.playing();
+    shell.backend.link_hand_over(device.id.clone(), playback);
 }
 
 pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec<El<'a>>, f32) {
@@ -107,7 +112,7 @@ pub(super) fn build<'a>(shell: &mut Shell, ui: &mut Ui, show_back: bool) -> (Vec
     };
     if let Some(owner) = volume_owner {
         body.push(section("Volume"));
-        body.push(col().w_full().gap(10.0).pad(12.0, 14.0, 14.0, 14.0).radius(16.0).bg(TILE).child(text(owner, bold(13.5, TEXT))).child(volume::bar(shell, ui)));
+        body.push(col().w_full().gap(10.0).pad(12.0, 14.0, 14.0, 14.0).radius(16.0).bg(TILE).child(text(owner, bold(13.5, TEXT))).child(volume::bar(shell, ui, id("po-volume"))));
     }
 
     body.push(section("Play on"));

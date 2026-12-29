@@ -3,7 +3,7 @@
 use super::{Shell, Tab};
 use crate::backend::CollectionId;
 use crate::gfx::{Color, Rect, Scene, TextSystem};
-const NAV_IDS: [&str; 5] = ["nav-home", "nav-library", "nav-local", "nav-downloads", "nav-search"];
+const NAV_IDS: [&str; 4] = ["nav-home", "nav-search", "nav-library", "nav-local"];
 
 pub(super) fn dragged_destination(shell: &Shell, ui: &Ui) -> Option<Id> {
     if !shell.theme.nav_draggable() || shell.settings_ui.open || shell.full_open
@@ -58,14 +58,14 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sy
         col().w_full().align_center().gap(6.0).child(logo_el).child(toggle_el)
     };
 
+    let library_selected = matches!(shell.tab, Tab::Library | Tab::Downloads);
     let nav = col()
         .w_full()
         .gap(4.0)
         .child(nav_row(shell, ui, id("nav-home"), "Home", if shell.tab == Tab::Home { "homeFilled" } else { "home" }, shell.tab == Tab::Home, expanded, label_alpha))
         .child(nav_row(shell, ui, id("nav-search"), "Search", if shell.tab == Tab::Search { "searchFilled" } else { "search" }, shell.tab == Tab::Search, expanded, label_alpha))
-        .child(nav_row(shell, ui, id("nav-library"), "Library", if shell.tab == Tab::Library { "libraryFilled" } else { "library" }, shell.tab == Tab::Library, expanded, label_alpha))
-        .child(nav_row(shell, ui, id("nav-local"), "Local", if shell.tab == Tab::Local { "folderFilled" } else { "folder" }, shell.tab == Tab::Local, expanded, label_alpha))
-        .child(nav_row(shell, ui, id("nav-downloads"), "Downloads", "download", shell.tab == Tab::Downloads, expanded, label_alpha));
+        .child(nav_row(shell, ui, id("nav-library"), "Library", if library_selected { "libraryFilled" } else { "library" }, library_selected, expanded, label_alpha))
+        .child(nav_row(shell, ui, id("nav-local"), "Local", if shell.tab == Tab::Local { "folderFilled" } else { "folder" }, shell.tab == Tab::Local, expanded, label_alpha));
 
     let mut playlists = col()
         .scroll_y(id("rail-scroll"))
@@ -161,7 +161,7 @@ pub(super) fn sidebar(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sy
     if let Some(glass) = glass {
         rail = rail.child(paint(move |p, rect| glass(p.scene, rect)).absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
     }
-    let selected = [Tab::Home, Tab::Search, Tab::Library, Tab::Local, Tab::Downloads].iter().position(|tab| *tab == shell.tab);
+    let selected = [Tab::Home, Tab::Search, Tab::Library, Tab::Local].iter().position(|tab| *tab == if library_selected { Tab::Library } else { shell.tab });
     let nav_top = top_pad + if expanded { 32.0 } else { 70.0 } + 21.0;
     if let Some(bar) = selected.and_then(|index| shell.theme.bar(index, nav_top)) {
         rail = rail.child(bar);
@@ -304,7 +304,7 @@ fn liked_button<'a>(ui: &mut Ui, expanded: bool, label_alpha: f32) -> El<'a> {
         .bg(SURFACE_HOVER.with_alpha(h))
         .scale(press)
         .child(badge)
-        .child_if(expanded, || text("Liked songs", font(13.0, TEXT_SECONDARY.lerp(TEXT, h)).lines(1)).grow(1.0).min_w(0.0).opacity(label_alpha))
+        .child_if(expanded, || text("Liked", font(13.0, TEXT_SECONDARY.lerp(TEXT, h)).lines(1)).grow(1.0).min_w(0.0).opacity(label_alpha))
 }
 
 fn new_button<'a>(ui: &mut Ui, expanded: bool, label_alpha: f32) -> El<'a> {

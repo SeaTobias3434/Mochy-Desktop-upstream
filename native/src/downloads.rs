@@ -179,8 +179,30 @@ impl Downloads {
         song.thumbnail.clone()
     }
 
+    pub fn has_playlist(&self, id: &str) -> bool {
+        self.playlists.lock().unwrap().iter().any(|p| p.id == id)
+    }
+
+    pub fn remove_playlist(&self, id: &str) -> io::Result<()> {
+        {
+            let mut lists = self.playlists.lock().unwrap();
+            let Some(list) = lists.iter().find(|p| p.id == id) else { return Ok(()) };
+            let shared: std::collections::HashSet<_> = lists.iter()
+                .filter(|p| p.id != id).flat_map(|p| &p.songs)
+                .filter(|s| supported(s)).map(|s| &s.id).collect();
+            for song in list.songs.iter().filter(|s| supported(s) && !shared.contains(&s.id)) {
+                self.delete_entry(&song.id, None)?;
+            }
+            self.write_playlist_change(&mut lists, id, None)
+        }
+    }
+
     pub fn update_playlist(&self, id: &str, replacement: Option<DownloadPlaylist>) -> io::Result<()> {
         let mut playlists = self.playlists.lock().unwrap();
+        self.write_playlist_change(&mut playlists, id, replacement)
+    }
+
+    fn write_playlist_change(&self, playlists: &mut Vec<DownloadPlaylist>, id: &str, replacement: Option<DownloadPlaylist>) -> io::Result<()> {
         let mut updated = playlists.clone();
         let removing = replacement.is_none();
         if let Some(index) = updated.iter().position(|playlist| playlist.id == id) {
@@ -246,6 +268,12 @@ impl Downloads {
         result
     }
 
+    pub fn is_ready(&self, song: &SongItem) -> bool {
+        matches!(song.source.as_deref(), None | Some(SOURCE))
+            && self.entries.lock().unwrap().get(&song.id)
+                .is_some_and(|entry| matches!(entry.row.status, Status::Ready { .. }))
+    }
+
     pub fn ready_without_lyrics(&self, song: &SongItem) -> bool {
         matches!(song.source.as_deref(), None | Some(SOURCE)) && self.manual_lyrics(song).is_none() && self.entries.lock().unwrap().get(&song.id)
             .is_some_and(|entry| matches!(entry.row.status, Status::Ready { .. }) && !entry.row.has_lyrics)
@@ -273,6 +301,16 @@ impl Downloads {
         Ok(true)
     }
 
+    // Serialize queued starts with removal so a late worker cannot recreate deleted files.
+    pub fn begin_queued(&self, song: SongItem, playlist: Option<&str>) -> Option<(u64, oneshot::Receiver<()>)> {
+        let Some(id) = playlist else { return self.begin(song) };
+        let lists = self.playlists.lock().unwrap();
+        if !lists.iter().any(|p| p.id == id) {
+            return None;
+        }
+        self.begin(song)
+    }
+
     pub fn begin(&self, song: SongItem) -> Option<(u64, oneshot::Receiver<()>)> {
         if !supported(&song) {
             return None;
@@ -292,9 +330,13 @@ impl Downloads {
     }
 
     pub fn cancel_or_delete(&self, id: &str, cancel: bool) -> io::Result<()> {
+        self.delete_entry(id, Some(cancel))
+    }
+
+    fn delete_entry(&self, id: &str, expected_active: Option<bool>) -> io::Result<()> {
         let mut entries = self.entries.lock().unwrap();
         let Some(entry) = entries.get(id) else { return Ok(()) };
-        if cancel != matches!(entry.row.status, Status::Downloading { .. }) {
+        if expected_active.is_some_and(|cancel| cancel != matches!(entry.row.status, Status::Downloading { .. })) {
             return Ok(());
         }
         let trash = if matches!(entry.row.status, Status::Ready { .. }) {

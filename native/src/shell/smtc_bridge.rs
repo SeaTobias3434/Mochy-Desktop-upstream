@@ -117,8 +117,8 @@ impl Shell {
             SeekDirection::Forward => amount,
             SeekDirection::Backward => -amount,
         };
-        let duration = self.player.duration();
-        let target = self.player.position().max(0.0) + offset;
+        let duration = self.duration();
+        let target = self.position().max(0.0) + offset;
         if duration > 0.0 && target >= duration {
             self.next();
         } else {
@@ -138,7 +138,7 @@ impl Shell {
             self.smtc.seek_hold = None;
             return 0.0;
         }
-        let actual = self.player.position().max(0.0);
+        let actual = self.position().max(0.0);
         if let Some((target, at)) = self.smtc.seek_hold {
             if (actual - target).abs() <= SEEK_SETTLE || at.elapsed() > SEEK_HOLD {
                 self.smtc.seek_hold = None;
@@ -151,7 +151,7 @@ impl Shell {
 
     fn smtc_snapshot(&mut self) -> Published {
         let has_track = self.current.is_some();
-        let playback = if !has_track || (!self.player.has_song() && self.play.want_now.is_none()) {
+        let playback = if !has_track || (self.play.youtube.is_none() && !self.player.has_song() && self.play.want_now.is_none()) {
             Playing::Stopped
         } else if self.playing() {
             Playing::Playing
@@ -170,7 +170,7 @@ impl Shell {
             ),
             None => (String::new(), String::new(), String::new(), String::new(), None),
         };
-        let player_duration = self.player.duration();
+        let player_duration = self.duration();
         let duration = if player_duration.is_finite() && player_duration > 0.0 {
             player_duration
         } else {

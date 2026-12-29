@@ -83,7 +83,7 @@ pub(super) fn render<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
 
     let mut page = col().w_full().child(page_title("Modules")).child(adder)
         .child(catalog(shell, ui));
-    let modules = shell.modules.list.clone();
+    let modules: Vec<_> = shell.modules.list.iter().filter(|m| !m.is_builtin()).cloned().collect();
     if modules.is_empty() {
         return page.child(text("beta unstable", font(12.5, TEXT_TERTIARY).line_height(1.4)).margin(12.0, 0.0, 0.0, 8.0));
     }
@@ -147,6 +147,22 @@ fn catalog<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
     col().w_full().margin(12.0, 0.0, 0.0, 0.0).child(group)
 }
 
+pub(super) fn providers<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
+    let providers: Vec<_> = shell.modules.list.iter().filter(|m| m.is_builtin()).cloned().collect();
+    let mut group = card_group();
+    for (i, provider) in providers.iter().enumerate() {
+        if i > 0 { group = group.child(row_divider()); }
+        group = group.child(module_row(shell, ui, provider, i));
+    }
+    group
+}
+
+pub(super) fn monochrome_logo<'a>(shell: &mut Shell, size: f32) -> El<'a> {
+    let img = shell.images.get(&shell.backend, crate::images::MONOCHROME_LOGO, 51.0, 51.0, 1.0);
+    row().size(size, size).no_shrink().bg(Color::BLACK).radius(size * 0.27)
+        .child_opt(img.map(|id| crate::ui::image(id).size(size, size).radius(size * 0.27)))
+}
+
 fn module_row<'a>(shell: &mut Shell, ui: &mut Ui, m: &Module, i: usize) -> El<'a> {
     let me = id_at("mod-row", i);
     let toggle = id_at("mod-on", i);
@@ -159,7 +175,11 @@ fn module_row<'a>(shell: &mut Shell, ui: &mut Ui, m: &Module, i: usize) -> El<'a
     }
     let lit = hover(ui, me);
     let letter: String = m.name.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_default();
-    let badge = row().size(40.0, 40.0).radius(12.0).center().no_shrink().bg(Color::WHITE).child(text(letter, bold(17.0, Color::BLACK)));
+    let badge = if m.id == "builtin.monochrome" {
+        monochrome_logo(shell, 40.0)
+    } else {
+        row().size(40.0, 40.0).radius(12.0).center().no_shrink().bg(Color::WHITE).child(text(letter, bold(17.0, Color::BLACK)))
+    };
     let mut chips = row().gap(6.0);
     for (on, label) in [(m.plays_songs(), "Songs"), (m.has_lyrics(), "Lyrics"), (m.resources.iter().any(|r| r == "metadata"), "Song info"), (m.has_shader(), "Shader"), (m.theme.is_some(), "Theme")] {
         if on {
@@ -183,13 +203,31 @@ fn module_row<'a>(shell: &mut Shell, ui: &mut Ui, m: &Module, i: usize) -> El<'a
         return head;
     }
     let remove = id_at("mod-remove", i);
-    if ui.clicked(remove) {
+    if !m.is_builtin() && ui.clicked(remove) {
         shell.backend.module_remove(m.id.clone());
         shell.modules.open = None;
     }
     let mut details = col().w_full().gap(10.0).pad(0.0, 16.0, 14.0, 68.0);
     if !m.description.is_empty() {
         details = details.child(text(m.description.clone(), font(13.0, TEXT_SECONDARY).line_height(1.4)));
+    }
+    #[cfg(windows)]
+    if m.id == "builtin.monochrome" {
+        let (status, active, busy) = crate::monochrome::status();
+        let custom = m.values.get("streamer").is_some_and(|s| !s.trim().is_empty());
+        details = details.child(text(format!("Conductor · {status}"), font(13.0, TEXT_SECONDARY)));
+        let mut controls = row().gap(8.0).wrap();
+        if m.enabled && !custom && !busy {
+            let verify = id_at("mono-verify", i);
+            if ui.clicked(verify) { shell.backend.monochrome_session(true); }
+            controls = controls.child(action_pill(ui, verify, if active { "Renovar" } else { "Verificar" }, false, true));
+        }
+        if active || busy {
+            let logout = id_at("mono-logout", i);
+            if ui.clicked(logout) { shell.backend.monochrome_session(false); }
+            controls = controls.child(action_pill(ui, logout, "Cerrar sesión", true, false));
+        }
+        details = details.child(controls);
     }
     let who = m.author.clone().map(|a| format!("By {a} · {}", m.base)).unwrap_or_else(|| m.base.clone());
     details = details.child(text(crate::i18n::tr((who).into()), font(12.0, TEXT_TERTIARY).lines(1)));
@@ -201,6 +239,9 @@ fn module_row<'a>(shell: &mut Shell, ui: &mut Ui, m: &Module, i: usize) -> El<'a
                 shell.modules.theme_page = Some((m.id.clone(), super::module_editor::PAGE.to_owned()));
             }
             details = details.child(row().child(action_pill(ui, edit, "Edit player layout", false, false)));
+            if super::module_theme::player_styles(m).nth(1).is_some() {
+                details = details.child(super::module_pages::player_styles(shell, ui, m, id_at("mod-styles", i)));
+            }
         }
         let pages = m.theme.as_ref().and_then(|theme| theme["pages"].as_array());
         for (index, page) in pages.into_iter().flatten().enumerate().filter(|(_, page)| page["inSettings"] == true) {
@@ -215,7 +256,9 @@ fn module_row<'a>(shell: &mut Shell, ui: &mut Ui, m: &Module, i: usize) -> El<'a
     for (k, setting) in m.settings.iter().enumerate() {
         details = details.child(setting_row(shell, ui, m, setting, i, k));
     }
-    details = details.child(row().child(action_pill(ui, remove, "Remove", true, false)));
+    if !m.is_builtin() {
+        details = details.child(row().child(action_pill(ui, remove, "Remove", true, false)));
+    }
     col().w_full().child(head).child(details)
 }
 

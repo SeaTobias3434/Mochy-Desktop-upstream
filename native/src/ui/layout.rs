@@ -578,6 +578,25 @@ impl Engine {
                 p.scene.pop_clip();
             }
         }
+        if let Some((id, Axis::X)) = el.scroll {
+            let state = &scrolls[&id];
+            if draw_self && state.show_arrows && visible.w >= 80.0 && visible.h >= 24.0 {
+                let size = (visible.h - 4.0).min(34.0);
+                let y = visible.y + (visible.h - size) * 0.5;
+                for (right, remaining, icon) in [(false, state.offset, "arrowLeft"), (true, state.max - state.offset, "arrowRight")] {
+                    if remaining <= 0.5 {
+                        continue;
+                    }
+                    let x = visible.x + if right { visible.w - size - 18.0 } else { 6.0 };
+                    let button = Rect::new(x, y, size, size);
+                    p.scene.fill(button, size * 0.5, Color::BLACK.with_alpha(0.85));
+                    p.scene.stroke(button, size * 0.5, 1.0, Color::WHITE.with_alpha(0.28));
+                    let glyph = Rect::new(x + size * 0.2, y + size * 0.2, size * 0.6, size * 0.6);
+                    p.icons.draw(p.scene, p.text, icon, glyph, Color::WHITE);
+                    hits.push(Hit { id: super::arrow_id(id, right), rect: button, full: button, scroll: None, passive: false });
+                }
+            }
+        }
         // a vertical scroll view that has somewhere to go shows a scrollbar along its right edge, on top of its content
         if let (true, Some((id, Axis::Y))) = (draw_self && el.scrollbar && !visible.is_empty(), el.scroll) {
             if let Some(state) = scrolls.get_mut(&id) {

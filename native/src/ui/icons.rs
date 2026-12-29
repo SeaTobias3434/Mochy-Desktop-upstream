@@ -12,12 +12,13 @@ macro_rules! icon_files {
 }
 
 const SOURCES: &[(&str, &str)] = icon_files!(
-    "album", "arrowLeft", "arrowRight", "artist", "chevron", "clock", "close", "download", "edit", "expand", "flask", "folder", "folderFilled", "heart", "heartFilled",
+    "album", "arrowLeft", "arrowRight", "artist", "chevron", "clock", "close", "download", "downloadBadge", "downloadComplete", "edit", "expand", "flask", "folder", "folderFilled", "heart", "heartFilled",
     "home", "homeFilled", "library", "libraryFilled", "lyrics", "mochy", "more", "music", "mute", "next", "pause", "phone", "pin",
     "play", "playlistAdd", "playlistPlay", "plus", "pointer", "prev", "profile", "queue", "queueMusic", "radio", "repeat",
     "repeatOne", "search", "searchFilled", "settings", "share", "shuffle", "sidebar", "sidebarExpand", "skipTriangle",
     "skipTriangleBack", "sparkles", "swap", "volume", "winMin", "winMax", "winRestore", "winClose", "lock", "link", "update", "chart",
-    "grid", "list", "check", "info", "graphicEq",
+    "grid", "list", "check", "info", "graphicEq", "audioNormalize", "audioMono", "audioReverb", "audioQuality", "crossfade",
+    "audio8d", "gaplessAlbum",
 );
 
 pub struct Icons {
@@ -54,7 +55,14 @@ impl Icons {
                 entry.as_ref()
             } else {
                 let Some(&(key_name, svg)) = SOURCES.iter().find(|(n, _)| *n == name) else { return vec![0; (w * h) as usize] };
-                let parsed = usvg::Tree::from_str(svg, &usvg::Options::default()).ok();
+                let options = usvg::Options::default();
+                #[cfg(windows)]
+                let external = std::env::current_exe().ok()
+                    .and_then(|exe| std::fs::read_to_string(exe.parent()?.join("assets/icons").join(format!("{key_name}.svg"))).ok())
+                    .and_then(|data| usvg::Tree::from_str(&data, &options).ok());
+                #[cfg(not(windows))]
+                let external = None;
+                let parsed = external.or_else(|| usvg::Tree::from_str(svg, &options).ok());
                 trees.insert(key_name, parsed);
                 trees.get(key_name).and_then(Option::as_ref)
             };
@@ -99,6 +107,19 @@ mod tests {
             let tree = usvg::Tree::from_str(svg, &options).unwrap_or_else(|e| panic!("{name} failed to parse: {e}"));
             let mask = rasterize(&tree, 24, 24);
             assert!(mask.iter().any(|a| *a > 0), "{name} came out blank");
+        }
+    }
+
+    #[test]
+    fn repeat_one_draws_a_number_inside_the_arrows_at_button_sizes() {
+        let options = usvg::Options::default();
+        let repeat = usvg::Tree::from_str(include_str!("../../assets/icons/repeat.svg"), &options).unwrap();
+        let repeat_one = usvg::Tree::from_str(include_str!("../../assets/icons/repeatOne.svg"), &options).unwrap();
+
+        for size in [14, 17] {
+            let center = (size / 2 * size + size / 2) as usize;
+            assert_eq!(rasterize(&repeat, size, size)[center], 0);
+            assert!(rasterize(&repeat_one, size, size)[center] > 127);
         }
     }
 }

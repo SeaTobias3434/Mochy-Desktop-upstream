@@ -137,7 +137,9 @@ impl ArtistView {
             Some(Ok(d)) => (d.page.subscribers.clone(), d.page.monthly_listeners.clone()),
             _ => (None, None),
         };
-        let line = [subscribers, listeners].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let line = [subscribers, listeners].into_iter().flatten()
+            .map(|metric| crate::i18n::artist_metric(&metric))
+            .collect::<Vec<_>>().join(" · ");
         let avatar = match photo {
             Some(img) => image(img).size(88.0, 88.0).radius(44.0).stroke(1.5, BORDER_SUBTLE),
             None => row().size(88.0, 88.0).radius(44.0).center().bg(SURFACE).stroke(1.0, BORDER_SUBTLE).child(icon("artist", 30.0, TEXT_SECONDARY)),
@@ -205,7 +207,7 @@ impl ArtistView {
     // about and the latest release, compact bento cards side by side
     fn cards<'a>(&'a self, ui: &mut Ui, covers: &mut Covers<'_>, data: &'a ArtistData, frame: &Frame, action: &mut ArtistAction) -> El<'a> {
         let apple = self.editorial();
-        let bio = apple.and_then(|a| a.bio.clone()).or_else(|| data.page.description.clone()).unwrap_or_else(|| format!("{} on YouTube Music.", self.name));
+        let bio = apple.and_then(|a| a.bio.clone()).or_else(|| data.page.description.clone()).unwrap_or_else(|| crate::i18n::tr(format!("{} on YouTube Music.", self.name).into()).into_owned());
         // the card shows the first paragraph, since the clamp counts lines per paragraph and the rest would spill past it
         let bio = bio.split('\n').map(str::trim).find(|p| !p.is_empty()).unwrap_or_default().to_string();
         let about = col()
@@ -235,12 +237,12 @@ impl ArtistView {
         }
         let (name, detail, cover) = match (latest_item, &apple_latest) {
             (Some(YTItem::Album(a)), apple) => {
-                let kind = apple.as_ref().map(|r| if r.single { "Single" } else { "Album" }).unwrap_or("Album");
+                let kind = crate::i18n::tr_str(if apple.as_ref().is_some_and(|release| release.single) { "Single" } else { "Album" });
                 let when = apple.as_ref().and_then(|r| r.date.clone()).or_else(|| a.year.map(|y| y.to_string())).unwrap_or_default();
                 (a.title.clone(), if when.is_empty() { kind.to_string() } else { format!("{kind} · {when}") }, Some(a.thumbnail.clone()))
             }
             (_, Some(r)) => (r.name.clone(), r.date.clone().unwrap_or_default(), r.artwork.as_deref().map(|t| apple_art(t, 300, 300))),
-            _ => ("Nothing new yet".to_string(), String::new(), None),
+            _ => (crate::i18n::tr_str("Nothing new yet").to_owned(), String::new(), None),
         };
         let art = match cover.as_deref().and_then(|u| covers.get(u, 72.0, 72.0)) {
             Some(img) => image(img).size(72.0, 72.0).radius(10.0).no_shrink(),

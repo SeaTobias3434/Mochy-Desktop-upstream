@@ -128,20 +128,20 @@ fn element<'a>(shell: &mut Shell, ui: &mut Ui, module: Option<&Module>, block: &
     Some(el)
 }
 
-fn player_styles<'a>(shell: &mut Shell, ui: &mut Ui, module: &Module, key: Id) -> El<'a> {
-    let player = &module.theme.as_ref().unwrap_or(&Value::Null)["player"];
+pub(super) fn player_styles<'a>(shell: &mut Shell, ui: &mut Ui, module: &Module, key: Id) -> El<'a> {
     let mut buttons = row().wrap().gap(8.0);
-    for (index, variant) in std::iter::once(player).chain(player["variants"].as_array().into_iter().flatten()).enumerate() {
-        let Some(name) = variant["name"].as_str() else { continue };
-        let Some(variant_id) = variant["id"].as_str() else { continue };
+    let selected = module.values.get("playerVariant").filter(|id| {
+        super::module_theme::player_styles(module).any(|(variant_id, _)| variant_id == id.as_str())
+    });
+    for (index, (variant_id, name)) in super::module_theme::player_styles(module).enumerate() {
         let me = sub(key, index as u64 + 1);
-        let selected = module.values.get("playerVariant").map_or(index == 0, |value| value == variant_id);
-        if ui.clicked(me) && !selected {
+        let active = selected.map_or(index == 0, |value| value == variant_id);
+        if ui.clicked(me) && !active {
             let mut updated = module.clone();
             updated.values.insert("playerVariant".to_owned(), variant_id.to_owned());
             shell.backend.module_save(updated);
         }
-        buttons = buttons.child(action_pill(ui, me, name.to_owned(), false, selected));
+        buttons = buttons.child(action_pill(ui, me, name.to_owned(), false, active));
     }
     buttons
 }

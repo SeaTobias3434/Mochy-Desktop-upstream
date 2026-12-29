@@ -22,6 +22,7 @@ pub enum MprisLoop {
     #[default]
     None,
     Track,
+    Playlist,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

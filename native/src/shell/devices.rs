@@ -290,7 +290,7 @@ fn render_add<'a>(shell: &mut Shell, ui: &mut Ui) -> El<'a> {
         let bars = paint(move |painter: &mut Painter<'_>, r: Rect| draw_barcode(painter, r, &code_for_bars)).w(240.0).h(26.0);
         let addr_caption = match &p.address {
             Some(ip) => format!("{}  ·  {}:{}", p.name, ip, p.port),
-            None => format!("{}  ·  port {}", p.name, p.port),
+            None => format!("{}  ·  {} {}", p.name, crate::i18n::tr_str("port"), p.port),
         };
         col()
             .w_full()

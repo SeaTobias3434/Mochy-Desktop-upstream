@@ -74,7 +74,7 @@ pub(super) fn content(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_sy
         lyrics_view(shell, ui, scene, text_system, area, words);
     }
     if list > 0.001 {
-        let rows = queue::view(shell, ui, scene.scale(), 4.0, 24.0);
+        let rows = queue::view(shell, ui, scene.scale(), 4.0, 24.0, true);
         let shown = col().w_full().h_full().px(SIDE - 10.0).opacity(list).offset(0.0, 18.0 * (1.0 - list)).child(rows);
         ui.render(scene, text_system, shown, area);
     }
@@ -243,6 +243,7 @@ fn lyrics_view(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
         high_bloom: high_bloom_enabled(&shell.settings),
         romanize: romanize_enabled(&shell.settings),
         animations: animations_enabled(&shell.settings),
+        playing: shell.playing(),
         bloom_shader: shell.lyrics_bloom.clone(),
         edge_fade: false,
     };
@@ -358,4 +359,13 @@ fn disc<'a>(ui: &mut Ui, me: Id, glyph: &'static str, on: bool) -> El<'a> {
         .bg(if on { Color::WHITE.with_alpha(0.9) } else { Color::WHITE.with_alpha(0.14 + 0.08 * lit) })
         .scale(press)
         .child(icon(glyph, 16.0, if on { Color::BLACK } else { Color::WHITE }))
+}
+
+// the heart flips at once and the library's next snapshot settles it
+pub(super) fn like(shell: &mut Shell) {
+    let Some(song) = shell.current.clone().filter(|_| shell.steer.is_none()) else { return };
+    if !shell.liked_ids.remove(&song.id) {
+        shell.liked_ids.insert(song.id.clone());
+    }
+    shell.backend.toggle_like(song);
 }

@@ -31,6 +31,7 @@ impl MprisLoop {
         match self {
             Self::None => "None",
             Self::Track => "Track",
+            Self::Playlist => "Playlist",
         }
     }
 
@@ -38,9 +39,7 @@ impl MprisLoop {
         match value {
             "None" => Ok(Self::None),
             "Track" => Ok(Self::Track),
-            "Playlist" => Err(fdo::Error::NotSupported(
-                "playlist loop is not supported".into(),
-            )),
+            "Playlist" => Ok(Self::Playlist),
             _ => Err(fdo::Error::InvalidArgs(format!(
                 "invalid loop status: {value}"
             ))),
@@ -601,13 +600,9 @@ mod tests {
 
     #[test]
     fn loop_mode_roundtrip() {
-        for mode in [MprisLoop::None, MprisLoop::Track] {
+        for mode in [MprisLoop::None, MprisLoop::Track, MprisLoop::Playlist] {
             assert_eq!(MprisLoop::parse(mode.as_str()), Ok(mode));
         }
-        assert!(matches!(
-            MprisLoop::parse("Playlist"),
-            Err(fdo::Error::NotSupported(_))
-        ));
         assert!(matches!(
             MprisLoop::parse("Invalid"),
             Err(fdo::Error::InvalidArgs(_))

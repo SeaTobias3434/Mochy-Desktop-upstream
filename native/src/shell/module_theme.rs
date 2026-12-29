@@ -6,6 +6,14 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+pub(super) fn player_styles(module: &Module) -> impl Iterator<Item = (&str, &str)> {
+    let theme = module.theme.as_ref().unwrap_or(&Value::Null);
+    std::iter::once(&theme["player"])
+        .chain(theme["player"]["variants"].as_array().into_iter().flatten())
+        .chain(theme["players"].as_array().into_iter().flatten())
+        .filter_map(|style| Some((style["id"].as_str()?, style["name"].as_str()?)))
+}
+
 #[derive(Default)]
 pub(super) struct Theme {
     module: Option<Module>,
@@ -38,8 +46,14 @@ impl Theme {
                 for name in module.theme_shaders() {
                     let Some(path) = module.theme_asset(name) else { continue };
                     let Ok(source) = std::fs::read_to_string(path) else { continue };
-                    let straight_alpha = module.theme.as_ref().and_then(|theme| seek_node(&theme["player"]))
-                        .is_some_and(|node| node["shader"] == name && node["premultipliedAlpha"].as_bool() != Some(true));
+                    let straight_alpha = module.theme.as_ref().is_some_and(|theme| {
+                        let base = &theme["player"];
+                        std::iter::once(base)
+                            .chain(base["variants"].as_array().into_iter().flatten())
+                            .chain(theme["players"].as_array().into_iter().flatten())
+                            .any(|player| seek_node(player, &|_| true).is_some_and(|node|
+                                node["shader"] == name && node["premultipliedAlpha"].as_bool() != Some(true)))
+                    });
                     match renderer.shader_with_alpha(gpu, &source, straight_alpha) {
                         Ok(shader) => { self.shaders.insert(name.to_string(), shader); }
                         Err(error) => crate::diag::log(&format!("Theme effect {name}: {error}")),
@@ -102,7 +116,7 @@ impl Theme {
 
     pub fn declares_action(&self, action: &str) -> bool {
         [&self.manifest()["mini"], self.player_manifest(), &self.player_manifest()["lyricsPage"]]
-            .into_iter().any(|node| module_motion::find(node, &|block| block["action"] == action && self.visible(block)).is_some())
+            .into_iter().any(|node| self.find_visible(node, &|block| block["action"] == action).is_some())
     }
 
     pub fn player_menu(&self) -> impl Iterator<Item = &Value> {
@@ -192,7 +206,7 @@ impl Theme {
         if !enabled {
             return module_motion::Pose::default();
         }
-        let player = &self.manifest()["player"];
+        let player = self.player_manifest();
         let event = if self.playing { "play" } else { "pause" };
         let spec = module_motion::find(player, &|node| node["action"] == "playPause" && node["on"].get(event).is_some());
         let motion = spec.map_or_else(module_motion::Pose::default, |node| {
@@ -205,7 +219,7 @@ impl Theme {
 
     pub fn lyrics_motion(&self, enabled: bool) -> module_motion::Pose {
         if enabled {
-            let page = &self.manifest()["player"]["lyricsPage"];
+            let page = &self.player_manifest()["lyricsPage"];
             if let Some(block) = module_motion::find(page, &|node| node["type"] == "lyrics" && node.get("enter").is_some()) {
                 return module_motion::transition(&block["enter"], &page["keyframes"], self.time - self.opened_at);
             }
@@ -224,41 +238,129 @@ impl Theme {
     pub(super) fn setting(&self, name: &str) -> Option<&str> {
         let module = self.module.as_ref()?;
         module.values.get(name).map(String::as_str)
+            .or_else(|| self.variant()?["values"][name].as_str())
             .or_else(|| module.settings.iter().find(|s| s.key == name).map(|s| s.default.as_str()))
-            .or_else(|| self.variant().or_else(|| self.manifest()["player"]["variants"].get(0))?["values"][name].as_str())
     }
 
     fn variant(&self) -> Option<&Value> {
-        let selected = self.module.as_ref()?.values.get("playerVariant")?;
-        self.manifest()["player"]["variants"].as_array()?.iter().find(|variant| variant["id"] == *selected)
+        let theme = self.manifest();
+        let base = &theme["player"];
+        let mut presets = base["variants"].as_array().into_iter().flatten();
+        let selected = self.module.as_ref()?.values.get("playerVariant");
+        selected.and_then(|id| {
+            presets.clone().chain(theme["players"].as_array().into_iter().flatten())
+                .find(|variant| variant["id"] == *id)
+        }).or_else(|| presets.find(|variant| variant.get("blocks").is_none()))
     }
 
     fn player_manifest(&self) -> &Value {
         self.variant().filter(|variant| variant.get("blocks").is_some()).unwrap_or(&self.manifest()["player"])
     }
 
+    pub(super) fn artwork_scale(&self) -> f32 {
+        let value = &self.player_manifest()["scale"];
+        let setting = value.as_str().and_then(|s| s.strip_prefix('$'))
+            .and_then(|key| self.setting(key)).and_then(|s| s.parse::<f32>().ok()).filter(|v| v.is_finite());
+        setting.or_else(|| number(value)).unwrap_or(1.0).clamp(0.65, 1.35)
+    }
+
     pub(super) fn visible(&self, block: &Value) -> bool {
         let Some(condition) = block["when"].as_str() else { return true };
-        if let Some((key, value)) = condition.split_once('=') {
-            return self.setting(key) == Some(value);
+        let condition = condition.trim();
+        let (key, expected, negate) = if let Some((key, value)) = condition.split_once("!=") {
+            (key, Some(value.trim()), true)
+        } else if let Some((key, value)) = condition.split_once('=') {
+            (key, Some(value.trim()), false)
+        } else if let Some(key) = condition.strip_prefix('!') {
+            (key, None, true)
+        } else {
+            (condition, None, false)
+        };
+        let value = match key.trim() {
+            "" => return true,
+            "@playing" => Some(if self.playing { "true" } else { "false" }),
+            "@paused" => Some(if self.playing { "false" } else { "true" }),
+            "@liked" => Some(if self.liked { "true" } else { "false" }),
+            key => self.setting(key).map(str::trim),
+        };
+        let matches = if let Some(expected) = expected {
+            value.is_some_and(|value| value.eq_ignore_ascii_case(expected))
+        } else {
+            value.is_some_and(|value| !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false"))
+        };
+        matches != negate
+    }
+
+    fn find_visible<'a>(&self, node: &'a Value, predicate: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+        if !self.visible(node) { return None; }
+        if predicate(node) { return Some(node); }
+        node["blocks"].as_array()?.iter().find_map(|child| self.find_visible(child, predicate))
+    }
+
+    pub(super) fn play_button(&self) -> Option<&Value> {
+        self.find_visible(self.player_manifest(), &|node| node["action"] == "playPause")
+    }
+
+    pub(super) fn play_image(&self, button: &Value) -> Option<&str> {
+        let node = self.find_visible(button, &|node| node["type"] == "image")?;
+        self.image_path(node["image"].as_str()?)
+    }
+
+    pub(super) fn mini_cover_fallback(&self) -> Option<&str> {
+        let node = self.find_visible(&self.manifest()["mini"], &|node| node["image"] == "{cover}")?;
+        self.image_path(node["fallback"].as_str()?)
+    }
+
+    pub(super) fn mini_like_color(&self, accent: Color) -> Color {
+        if let Some(color) = self.setting("CustomLikeColor").and_then(hex_color) {
+            return color;
         }
-        if let Some(key) = condition.strip_prefix('!') {
-            return self.setting(key) == Some("false");
+        self.find_visible(&self.manifest()["mini"], &|node| node["action"] == "like")
+            .and_then(|node| self.color(node["color"].as_str()?, accent)).unwrap_or(Color::WHITE)
+    }
+
+    pub(super) fn album_label(&self) -> Option<&str> {
+        let header = self.find_visible(self.player_manifest(), &|node| node["when"] == "fcHeader")?;
+        let label = self.find_visible(header, &|node| node["text"].as_str().is_some_and(|text| !text.starts_with('{')))?;
+        label["text"].as_str()
+    }
+
+    pub(super) fn shows_inline_lyrics(&self) -> bool {
+        self.find_visible(self.player_manifest(), &|node| node["when"] == "fcLyrics").is_some()
+    }
+
+    pub(super) fn draws_full_cover(&self) -> bool {
+        self.player_manifest()["background"].as_array().is_some_and(|layers| {
+            layers.iter().any(|layer| layer["type"] == "liveCover" && self.visible(layer))
+        })
+    }
+
+    pub(super) fn shows_full_cover_actions(&self) -> bool {
+        self.find_visible(self.player_manifest(), &|node| node["when"] == "fcBar").is_some()
+    }
+
+    pub(super) fn cover_media(&self, video: Option<crate::gfx::ImageId>, canvas: Option<crate::gfx::ImageId>) -> Option<crate::gfx::ImageId> {
+        match self.setting("coverMedia") {
+            Some("still") => None,
+            Some("animated") => canvas,
+            Some("video") => video,
+            _ if self.setting("animatedCanvas") == Some("false") => video,
+            _ => video.or(canvas),
         }
-        self.setting(condition).is_some_and(|value| value != "false" && !value.is_empty())
     }
 
     pub(super) fn color(&self, value: &str, cover: Color) -> Option<Color> {
         let (primary, fallback) = value.split_once('|').unwrap_or((value, ""));
         let resolved = primary.strip_prefix('$').map_or(Some(primary), |key| self.setting(key));
-        match resolved {
-            Some("cover" | "played") => Some(cover),
-            _ => resolved.and_then(hex_color).or_else(|| hex_color(fallback)),
-        }
+        let parse = |value| match value {
+            "cover" | "played" => Some(cover),
+            _ => hex_color(value),
+        };
+        resolved.and_then(parse).or_else(|| parse(fallback))
     }
 
     pub fn accent(&self, cover: Color) -> Color {
-        for setting in ["Accent", "ringColor", "CustomLikeColor"] {
+        for setting in ["Accent", "ringColor"] {
             if let Some(color) = self.setting(setting).and_then(|value| self.color(value, cover)).filter(|c| c.a > 0.0) {
                 return color;
             }
@@ -275,6 +377,9 @@ impl Theme {
     }
 
     pub fn mini_tint(&self, cover: Color, default: Color) -> Color {
+        if self.setting("barColor") == Some("cover") {
+            return cover.with_alpha(0.62);
+        }
         self.manifest().pointer("/mini/background/color").and_then(Value::as_str)
             .and_then(|color| self.color(color, cover)).unwrap_or(default)
     }
@@ -305,7 +410,7 @@ impl Theme {
             let scale = p.scene.scale();
             let top = (nav_top + 40.0 * selected as f32) * scale;
             let effect = size(effect, p.scene, rect)
-                .float4("pill", 8.0 * scale, top, (rect.w - 8.0) * scale, top + 36.0 * scale)
+                .float4("pill", 7.0 * scale, top, (rect.w - 7.0) * scale, top + 36.0 * scale)
                 .float("pillShown", 1.0);
             p.scene.shader(rect, effect);
         }).absolute(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
@@ -334,7 +439,7 @@ impl Theme {
         if self.setting("wavySeek") == Some("false") {
             return None;
         }
-        let node = seek_node(&self.manifest()["player"])?;
+        let node = seek_node(self.player_manifest(), &|node| self.visible(node))?;
         let effect = self.effect(node)?
             .float("time", time)
             .float("progress", progress)
@@ -352,7 +457,7 @@ impl Theme {
             }
             block["blocks"].as_array()?.iter().find_map(lyrics_node)
         }
-        self.effect(lyrics_node(&self.manifest()["player"])?).map(|effect| effect.float("time", time))
+        self.effect(lyrics_node(self.player_manifest())?).map(|effect| effect.float("time", time))
     }
 }
 
@@ -365,14 +470,15 @@ fn has_motion(value: &Value) -> bool {
     }
 }
 
-fn seek_node(block: &Value) -> Option<&Value> {
+fn seek_node<'a>(block: &'a Value, visible: &impl Fn(&Value) -> bool) -> Option<&'a Value> {
+    if !visible(block) { return None; }
     let children = block["blocks"].as_array()?;
-    if children.iter().any(|child| child["type"] == "progress") {
-        if let Some(shader) = children.iter().find(|child| child["type"] == "shader") {
+    if children.iter().any(|child| child["type"] == "progress" && visible(child)) {
+        if let Some(shader) = children.iter().find(|child| child["type"] == "shader" && visible(child)) {
             return Some(shader);
         }
     }
-    children.iter().find_map(seek_node)
+    children.iter().find_map(|child| seek_node(child, visible))
 }
 
 fn theme_images(value: &Value, module: &Module, images: &mut HashMap<String, String>) {
@@ -382,7 +488,7 @@ fn theme_images(value: &Value, module: &Module, images: &mut HashMap<String, Str
         }
     }
     if let Some(fields) = value.as_object() {
-        if let Some(path) = fields.get("image").and_then(Value::as_str) {
+        for path in ["image", "fallback"].into_iter().filter_map(|key| fields.get(key).and_then(Value::as_str)) {
             if let Some(file) = module.theme_asset(path) {
                 images.insert(path.to_owned(), file.to_string_lossy().into_owned());
             }
@@ -422,7 +528,7 @@ pub(super) fn home(shell: &mut Shell, scene: &mut Scene, rect: Rect, time: f32) 
         return;
     }
     let manifest = shell.theme.manifest();
-    let configured = &manifest["appBackground"];
+    let configured = if shell.theme.setting("kansoDefaultLook") == Some("false") { &Value::Null } else { &manifest["appBackground"] };
     let page = if configured.is_object() {
         None
     } else {
@@ -446,6 +552,17 @@ pub(super) fn player(shell: &mut Shell, scene: &mut Scene, rect: Rect, url: &str
     if let Some(layers) = player["background"].as_array() {
         for item in layers {
             let time = settings_prefs::animations_enabled(&shell.settings).then_some(time);
+            if item["type"] == "liveCover" {
+                if !shell.theme.visible(item) { continue; }
+                if let Some(image) = shell.theme.cover_media(shell.yt_video_image, shell.canvas_image) {
+                    let side = rect.w.max(rect.h);
+                    let u = (1.0 - rect.w / side) * 0.5;
+                    let v = (1.0 - rect.h / side) * 0.5;
+                    let opacity = number(&item["opacity"]).unwrap_or(1.0).clamp(0.0, 1.0);
+                    scene.image_uv(image, rect, [u, v, 1.0 - u, 1.0 - v], 0.0, opacity);
+                    continue;
+                }
+            }
             layer(&shell.theme, &mut shell.images, &shell.backend, scene, rect, item, url, time);
         }
     }
@@ -461,32 +578,52 @@ pub(super) fn player(shell: &mut Shell, scene: &mut Scene, rect: Rect, url: &str
 }
 
 pub(super) fn decorations(shell: &mut Shell, scene: &mut Scene, rect: Rect, anim: bool) {
-    fn collect<'a>(node: &'a Value, items: &mut Vec<&'a Value>) {
-        if (node["type"] == "image" && !node["animate"].is_null())
+    fn collect<'a>(theme: &Theme, node: &'a Value, in_stack: bool, parent: module_motion::Pose,
+        motion: &impl Fn(&Value) -> module_motion::Pose, items: &mut Vec<(&'a Value, module_motion::Pose)>,
+    ) {
+        if items.len() >= 24 || !theme.visible(node) { return; }
+        let animated = !node["animate"].is_null();
+        let stack = node["type"] == "stack" && (animated || in_stack);
+        let mut own = motion(node);
+        own.x += number(&node["x"]).unwrap_or(0.0);
+        own.y += number(&node["y"]).unwrap_or(0.0);
+        own.rotation += number(&node["rotate"]).unwrap_or(0.0).to_radians();
+        own.opacity *= number(&node["opacity"]).unwrap_or(1.0).clamp(0.0, 1.0);
+        let pose = parent.combine(own);
+        if (node["type"] == "image" && (animated || in_stack))
+            || node["type"] == "visualizer"
             || (node["shape"] == "circle" && node["animate"]["type"] == "beat") {
-            items.push(node);
+            items.push((node, pose));
         }
         if let Some(children) = node["blocks"].as_array() {
-            for child in children { collect(child, items); }
+            let parent = if stack { pose } else { parent };
+            for child in children { collect(theme, child, in_stack || stack, parent, motion, items); }
         }
     }
     let player = shell.theme.player_manifest();
     let mut items = Vec::new();
-    collect(player, &mut items);
     let audio = shell.player.theme_audio();
-    let scale = (rect.w * 0.46 / 392.0).clamp(0.5, 1.65);
+    let motion = |item: &Value| {
+        if !anim { return module_motion::Pose::default(); }
+        let keys = &player["keyframes"];
+        module_motion::looping(&item["animate"], keys, shell.theme.time, audio)
+            .combine(module_motion::transition(&item["enter"], keys, shell.theme.time - shell.theme.opened_at))
+    };
+    collect(&shell.theme, player, false, module_motion::Pose::default(), &motion, &mut items);
+    let scale = (rect.w * 0.46 / 392.0).clamp(0.5, 1.65) * shell.theme.artwork_scale();
     let area = Rect::new(0.0, 46.0, rect.w * 0.5, (rect.h * 0.68 - 46.0).max(1.0));
     scene.push_clip(area, 0.0);
-    for item in items.into_iter().filter(|item| shell.theme.visible(item)).take(16) {
+    for (item, pose) in items {
         let height = number(&item["height"]).unwrap_or(70.0).clamp(16.0, 330.0) * scale;
-        let mut pose = module_motion::Pose::default();
-        if anim {
-            let keys = &player["keyframes"];
-            pose = module_motion::looping(&item["animate"], keys, shell.theme.time, audio);
-            pose = pose.combine(module_motion::transition(&item["enter"], keys, shell.theme.time - shell.theme.opened_at));
+        let x = area.w * 0.5 + pose.x * scale;
+        let y = area.y + area.h * 0.47 + pose.y * scale;
+        if item["type"] == "visualizer" {
+            let Some(color) = item["color"].as_str().and_then(|color| shell.theme.color(color, Color::WHITE)) else { continue };
+            if color.a > 0.0 {
+                draw_visualizer(scene, area, x, y, height, item["style"].as_str(), color, audio);
+            }
+            continue;
         }
-        let x = area.w * 0.5 + (number(&item["x"]).unwrap_or(0.0) + pose.x) * scale;
-        let y = area.y + area.h * 0.47 + (number(&item["y"]).unwrap_or(0.0) + pose.y) * scale;
         if item["shape"] == "circle" {
             if shell.theme.setting("Ring") != Some("false") {
                 let side = height * pose.scale;
@@ -501,14 +638,39 @@ pub(super) fn decorations(shell: &mut Shell, scene: &mut Scene, rect: Rect, anim
         let Some((asset, aspect)) = shell.images.get_fit(&shell.backend, path, area.w, height, scene.scale()) else { continue };
         let width = number(&item["width"]).map_or(height * aspect, |w| w * scale);
         let image = Rect::new(x - width * pose.scale * 0.5, y - height * pose.scale * 0.5, width * pose.scale, height * pose.scale);
-        let rotation = number(&item["rotate"]).unwrap_or(0.0).to_radians() + pose.rotation;
-        scene.image_rotated(asset, image, rotation, number(&item["opacity"]).unwrap_or(1.0).clamp(0.0, 1.0) * pose.opacity);
+        scene.image_rotated(asset, image, pose.rotation, pose.opacity);
     }
     scene.pop_clip();
 }
 
+fn draw_visualizer(scene: &mut Scene, area: Rect, x: f32, y: f32, height: f32, style: Option<&str>, color: Color, audio: [f32; 4]) {
+    match style {
+        Some("ring") => {
+            let radius = height * 0.45;
+            for index in 0..48 {
+                let angle = std::f32::consts::TAU * index as f32 / 48.0;
+                let (sin, cos) = angle.sin_cos();
+                let level = audio[index / 12];
+                let r = radius + 10.0 * level;
+                let side = 2.0 + 3.5 * level;
+                scene.fill(Rect::new(x + cos * r - side * 0.5, y + sin * r - side * 0.5, side, side), side * 0.5, color);
+            }
+        }
+        Some("wave") => {
+            let step = area.w * 0.72 / 48.0;
+            let bottom = area.y + area.h * 0.95;
+            for index in 0..48 {
+                let level = audio[index / 12];
+                let h = 2.0 + level * height * 0.75;
+                scene.fill(Rect::new(area.x + area.w * 0.14 + index as f32 * step, bottom - h * 0.5, step * 0.55, h), 2.0, color);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn lyrics_background(shell: &mut Shell, scene: &mut Scene, rect: Rect, url: &str, time: f32, anim: bool) {
-    if let Some(layers) = shell.theme.manifest()["player"]["lyricsPage"]["background"].as_array() {
+    if let Some(layers) = shell.theme.player_manifest()["lyricsPage"]["background"].as_array() {
         scene.push_clip(rect, 0.0);
         scene.push_opacity(0.72);
         for item in layers {
@@ -544,13 +706,13 @@ fn visit_art_effects(theme: &Theme, blocks: &[Value], time: f32, playing: bool, 
             }
         }
         if let Some(children) = block["blocks"].as_array() {
-            visit_art_effects(theme, children, time, playing, audio, on_title, draw);
+            if theme.visible(block) { visit_art_effects(theme, children, time, playing, audio, on_title, draw); }
         }
     }
 }
 
 pub(super) fn title_effect<'a>(shell: &Shell, ui: &Ui) -> El<'a> {
-    let player = &shell.theme.manifest()["player"];
+    let player = shell.theme.player_manifest();
     let Some(blocks) = player["blocks"].as_array() else { return div().h(0.0) };
     if shell.theme.shaders.is_empty() {
         return div().h(0.0);
@@ -574,7 +736,7 @@ fn layer(theme: &Theme, images: &mut crate::images::Images, backend: &crate::bac
     let kind = item["type"].as_str().unwrap_or_default().to_ascii_lowercase();
     let cover_tint = images.theme(cover).unwrap_or(Color::hex(0x23232a));
     let pose = time.map_or_else(module_motion::Pose::default, |time| {
-        module_motion::looping(&item["animate"], &theme.manifest()["player"]["keyframes"], time, [0.0; 4])
+        module_motion::looping(&item["animate"], &theme.player_manifest()["keyframes"], time, [0.0; 4])
     });
     let opacity = number(&item["opacity"]).unwrap_or(1.0).clamp(0.0, 1.0) * pose.opacity;
     let tint = |v: &Value| v.as_str().and_then(|v| theme.color(v, cover_tint));
@@ -589,7 +751,17 @@ fn layer(theme: &Theme, images: &mut crate::images::Images, backend: &crate::bac
                 scene.pop_clip();
             }
         }
-        "ambient" | "coverblur" | "playingcover" | "livecover" => {
+        "livecover" => {
+            if let Some((image, aspect)) = images.get_fit(backend, cover, rect.w, rect.h, scene.scale()) {
+                let ratio = rect.w / rect.h / aspect;
+                let u = (1.0 - ratio.min(1.0)) * 0.5;
+                let v = (1.0 - ratio.recip().min(1.0)) * 0.5;
+                scene.image_uv(image, rect, [u, v, 1.0 - u, 1.0 - v], 0.0, opacity);
+            } else if item["fallback"].is_object() {
+                layer(theme, images, backend, scene, rect, &item["fallback"], cover, time);
+            }
+        }
+        "ambient" | "coverblur" | "playingcover" => {
             if let Some(image) = images.soft(backend, cover) {
                 scene.image(image, rect, 0.0, opacity);
             } else {
@@ -622,5 +794,57 @@ fn layer(theme: &Theme, images: &mut crate::images::Images, backend: &crate::bac
         for child in layers {
             layer(theme, images, backend, scene, rect, child, cover, time);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{player_styles, Theme};
+    use serde_json::json;
+
+    fn example() -> Theme {
+        Theme {
+            module: Some(serde_json::from_value(json!({
+                "id": "zip.test", "base": "test.zip", "name": "Test", "version": "1",
+                "description": "", "resources": [], "enabled": true, "addedAt": 0,
+                "values": { "size": "0.8", "dock": "liquid" },
+                "theme": {
+                    "player": { "id": "base", "name": "Base", "scale": "$size", "variants": [
+                        { "id": "alternate", "name": "Alternate", "blocks": [], "scale": 1.2 },
+                        { "id": "gradient", "name": "Gradient", "values": { "backgroundTone": "cover" } }
+                    ] },
+                    "players": [{ "id": "full", "name": "Full cover", "blocks": [], "scale": 1.1 }],
+                }
+            })).unwrap()),
+            ..Theme::default()
+        }
+    }
+
+    #[test]
+    fn alternate_players_and_presets_use_the_selected_manifest() {
+        let mut theme = example();
+        assert_eq!(player_styles(theme.module.as_ref().unwrap()).map(|(id, _)| id).collect::<Vec<_>>(),
+            ["base", "alternate", "gradient", "full"]);
+        for (selected, layout, scale) in [
+            ("base", "base", 0.8), ("alternate", "alternate", 1.2),
+            ("gradient", "base", 0.8), ("full", "full", 1.1),
+            ("missing", "base", 0.8),
+        ] {
+            theme.module.as_mut().unwrap().values.insert("playerVariant".into(), selected.into());
+            assert_eq!(theme.player_manifest()["id"], layout);
+            assert_eq!(theme.artwork_scale(), scale);
+        }
+    }
+
+    #[test]
+    fn visibility_respects_inequality_and_playback_ancestors() {
+        let mut theme = example();
+        assert!(theme.visible(&json!({ "when": "dock != rezchy" })));
+        assert!(!theme.visible(&json!({ "when": "dock != LIQUID" })));
+        let root = json!({ "when": "@playing", "blocks": [{ "action": "playPause" }] });
+        let is_play = |node: &serde_json::Value| node["action"] == "playPause";
+        assert!(theme.find_visible(&root, &is_play).is_none());
+        theme.playing = true;
+        assert!(theme.find_visible(&root, &is_play).is_some());
     }
 }

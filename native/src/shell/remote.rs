@@ -4,7 +4,7 @@ use super::devices::DevicesSub;
 use super::settings_prefs::{blur_enabled, canvas_high_quality, set_pref, yt_video_enabled};
 use super::Shell;
 use crate::gfx::{Color, Rect, Scene, TextSystem};
-use crate::theme::{BORDER_GLASS, GLASS_BLUR, GLASS_SATURATION, GLASS_TINT, OUTER_GAP};
+use crate::theme::{GLASS_BLUR, GLASS_SATURATION, GLASS_TINT};
 use crate::ui::{div, icon, id, row, Ui};
 use crate::widgets::{bounce, hover};
 use mochy_core::link::PlayerMirror;
@@ -24,15 +24,14 @@ pub(super) fn build_mirror(shell: &Shell) -> PlayerMirror {
         ready: shell.local_playback_ready(),
         handoff: shell.play.handoff.clone(),
         handoff_error: shell.play.handoff_error.clone(),
-        position: shell.player.position(),
-        duration: shell.player.duration(),
+        position: shell.position(),
+        duration: shell.duration(),
         index: shell.index,
         up_next,
         queue: shell.queue.clone(),
         liked: shell.current_liked(),
         shuffle: shell.shuffle,
-        // PlayerMirror expects bool: true if any repeat mode is active
-        repeat: shell.repeat != 0,
+        repeat: shell.repeat,
         volume: shell.player.volume(),
         stream: super::song_details::stream_wire(shell),
     }
@@ -73,9 +72,16 @@ pub(super) fn handle_command(shell: &mut Shell, cmd: serde_json::Value) {
         }
         "finishHandoff" if shell.play.handoff.as_deref() == cmd["handoff"].as_str() && shell.play.handoff.is_some() => {
             if let (Some(position), Some(playing)) = (cmd.pointer("/activate/0").and_then(|v| v.as_f64()), cmd.pointer("/activate/1").and_then(|v| v.as_bool())) {
+                if let Some(shuffle) = cmd["modes"]["shuffle"].as_bool() {
+                    // The sender already put the songs in playback order.
+                    shell.shuffle = shuffle;
+                }
+                if let Some(repeat) = cmd["modes"]["repeat"].as_u64().filter(|mode| *mode <= 2) {
+                    shell.repeat = repeat as u8;
+                }
                 if shell.play.handoff_staged {
                     shell.player.set_paused(true);
-                    shell.play.handoff_seek = Some((shell.player.seek_for_handoff(position), playing));
+                    shell.play.handoff_seek = Some((shell.player.seek_confirmed(position), playing));
                     return;
                 }
             } else {
@@ -126,6 +132,13 @@ pub(super) fn handle_command(shell: &mut Shell, cmd: serde_json::Value) {
                 }
             }
         }
+        "control" if cmd["action"] == "seek" => {
+            if let Some(pos) = cmd["position"].as_f64() {
+                shell.seek_here(pos);
+            }
+            // Publish the new position when the decoder acknowledges the seek.
+            return;
+        }
         "control" => control(shell, &cmd),
         _ => {}
     }
@@ -139,7 +152,7 @@ fn control(shell: &mut Shell, cmd: &serde_json::Value) {
         "toggle" => shell.toggle_play(),
         "play" => {
             if shell.current.is_some() {
-                shell.player.set_paused(false);
+                shell.resume_or_retry();
             }
         }
         "pause" => {
@@ -147,16 +160,11 @@ fn control(shell: &mut Shell, cmd: &serde_json::Value) {
                 .is_none_or(|id| shell.current.as_ref().is_some_and(|song| song.id == id));
             let index_matches = cmd["expectedIndex"].as_u64().is_none_or(|index| index as usize == shell.index);
             if song_matches && index_matches && shell.steer.is_none() {
-                shell.player.set_paused(true);
+                shell.pause_playback();
             }
         }
         "next" => shell.next(),
         "previous" => shell.previous(),
-        "seek" => {
-            if let Some(pos) = cmd.get("position").and_then(|v| v.as_f64()) {
-                shell.seek_here(pos);
-            }
-        }
         // a phone that says which way it wants the heart only flips it when it isn't that way yet
         "like" => {
             if let Some(song) = shell.current.clone() {
@@ -247,15 +255,14 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
         .radius(15.0)
         .align_center()
         .bg(if glass_on { GLASS_TINT.lerp(Color::WHITE, 0.06 * lit) } else { Color::hex(0x1c1c1e).lerp(Color::hex(0x2a2a2c), lit) })
-        .stroke(1.0, BORDER_GLASS)
         .shadow(8.0, 22.0, Color::BLACK.with_alpha(0.4))
-        .scale(bounce(ui, me, 1.0, 0.94))
+        .scale(bounce(ui, me, 1.05, 0.92))
         .child(icon("phone", 13.0, Color::WHITE))
         .child(div().size(7.0, 7.0).radius(3.5).no_shrink().bg(if live { LIVE_DOT } else { AWAY_DOT }));
     if glass_on {
         chip = chip.glass(GLASS_BLUR, GLASS_SATURATION);
     }
-    let x = (pill.right() - 64.0).max(OUTER_GAP);
-    let y = (pill.y - 38.0).max(OUTER_GAP);
+    let x = pill.x + pill.w + 8.0;
+    let y = pill.y + (pill.h - 30.0) * 0.5;
     ui.render(scene, text_system, row().child(chip), Rect::new(x, y, 60.0, 30.0));
 }

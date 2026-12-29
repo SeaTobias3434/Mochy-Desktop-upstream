@@ -92,6 +92,11 @@ impl Home {
         self.rebuild_rows();
     }
 
+    pub fn reload_feed(&mut self) {
+        self.recommended = Recommended::default();
+        self.set_feed(Feed::Loading);
+    }
+
     // stores a fresh library snapshot and rebuilds the ordered rows once
     #[allow(dead_code)]
     pub fn set_library(&mut self, snapshot: LibrarySnapshot) {
@@ -118,7 +123,7 @@ impl Home {
     }
 
     // updates the hero carousel cards, transitions, gacha spin, and swipe/click input
-    pub fn update_hero(&mut self, ui: &Ui, viewport_h: f32, current: Option<&SongItem>, playing: bool, time: f32) -> HeroAction {
+    pub fn update_hero(&mut self, ui: &Ui, viewport_h: f32, current: Option<&SongItem>, playing: bool, time: f32, auto_turn: bool) -> HeroAction {
         let page = match &self.feed {
             Feed::Ready(p) => Some(p),
             _ => None,
@@ -130,7 +135,7 @@ impl Home {
         self.hero.sync(page, current, personal, time);
         let scroll_y = ui.scroll_offset(id("home"));
         let scroll_p = (scroll_y / Hero::height(viewport_h).max(1.0)).clamp(0.0, 1.0);
-        self.hero.update(ui, current, playing, scroll_p, time)
+        self.hero.update(ui, current, playing, scroll_p, time, auto_turn)
     }
 
     // the frameless hero banner owns the full-bleed ambient backdrop and dissolve into PANEL
@@ -147,7 +152,7 @@ impl Home {
                 page.child(div().w_full().h(hero_h).no_shrink().bg_vertical(SURFACE, base_bg))
                     .children((0..3).map(|i| skeleton_shelf(i, frame)))
             }
-            Feed::Failed => page.child(failed(ui, frame)).children(
+            Feed::Failed => page.pad(96.0, 0.0, 78.0, 0.0).child(failed(ui, frame)).children(
                 self.rows.iter().enumerate().map(|(i, row)| shelves::shelf(ui, covers, &row.section, row.look, i, frame, self.library.as_ref())),
             ),
             Feed::Ready(home) => {
@@ -215,8 +220,7 @@ fn failed<'a>(ui: &mut Ui, frame: &Frame) -> El<'a> {
         .child(row().wrap().gap(8.0).margin(8.0, 0.0, 0.0, 0.0)
             .child(button(ui, "home-retry", "Try again", ACCENT))
             .child(button(ui, "home-offline-library", "Library", SURFACE))
-            .child(button(ui, "home-offline-local", "Local", SURFACE))
-            .child(button(ui, "home-offline-downloads", "Downloads", SURFACE)))
+            .child(button(ui, "home-offline-local", "Local", SURFACE)))
 }
 
 // says hello with the name from this computer's account, or a plain welcome when there's no name

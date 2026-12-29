@@ -29,6 +29,14 @@ enum Setup {
     Again(String),
 }
 
+type TextTile = (u32, u32, f32, Vec<u8>);
+
+struct CardTiles {
+    name: String,
+    language: crate::i18n::Language,
+    marquee: TextTile,
+    giant: Option<TextTile>,
+}
 #[derive(Default)]
 pub(crate) struct ProfilesUi {
     pub registry: Registry,
@@ -51,8 +59,9 @@ pub(crate) struct ProfilesUi {
     pub(crate) avatar_tex: Option<ImageId>,
     avatar_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
     picked_avatar: Option<String>,
-    // cached rotated vertical marquee texture for ProfileIdCard (name, silver, tile_h, image)
-    marquee_tex: Option<(String, bool, f32, ImageId)>,
+    // cached rotated vertical marquee texture for ProfileIdCard (name, silver, language, tile_h, image)
+    card_tiles: Option<mpsc::Receiver<CardTiles>>,
+    marquee_tex: Option<(String, bool, crate::i18n::Language, f32, ImageId)>,
     // android-matched showcase header textures (seamless dot tile & giant MOCHY column)
     dots_tex: Option<ImageId>,
     giant_tex: Option<(f32, f32, ImageId)>,
@@ -78,6 +87,8 @@ impl ProfilesUi {
         renderer: &mut Renderer,
         settings: &mochy_core::library::AppSettings,
         marquee_wanted: Option<(String, bool)>,
+        wake: &crate::backend::Wake,
+        interactive: bool,
     ) {
         if let Some(rx) = &self.avatar_rx {
             if let Ok(picked) = rx.try_recv() {
@@ -104,16 +115,58 @@ impl ProfilesUi {
         }
 
         if let Some((name, silver)) = marquee_wanted {
+            let language = crate::i18n::current_language();
             let needs_rebuild = match &self.marquee_tex {
-                Some((cur_name, cur_silver, _, _)) => cur_name != &name || *cur_silver != silver,
+                Some((cur_name, cur_silver, cur_language, _, _)) => {
+                    cur_name != &name || *cur_silver != silver || *cur_language != language
+                }
                 None => true,
             };
+            if !silver && interactive {
+                if let Some(rx) = &self.card_tiles {
+                    match rx.try_recv() {
+                        Ok(tiles) => {
+                            self.card_tiles = None;
+                            if let Some((w, h, tile_h, rgba)) = tiles.giant {
+                                self.giant_tex = Some((w as f32, tile_h, renderer.upload_image_premul(gpu, w, h, &rgba)));
+                            }
+                            if tiles.name == name && tiles.language == language {
+                                let (w, h, tile_h, rgba) = tiles.marquee;
+                                let tex = renderer.upload_image_premul(gpu, w, h, &rgba);
+                                if let Some((_, _, _, _, old)) = self.marquee_tex.replace((name.clone(), false, language, tile_h, tex)) {
+                                    renderer.remove_image(old);
+                                }
+                                return;
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => return,
+                        Err(mpsc::TryRecvError::Disconnected) => self.card_tiles = None,
+                    }
+                }
+                if needs_rebuild || self.giant_tex.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    self.card_tiles = Some(rx);
+                    let need_giant = self.giant_tex.is_none();
+                    let wake = wake.clone();
+                    std::thread::spawn(move || {
+                        let marquee = rasterize_rotated_marquee_rgba(&name, false);
+                        let giant = need_giant.then(rasterize_giant_tile);
+                        if tx.send(CardTiles { name, language, marquee, giant }).is_ok() {
+                            wake();
+                        }
+                    });
+                }
+                if self.dots_tex.is_none() {
+                    self.dots_tex = Some(upload_dots_tile(gpu, renderer));
+                }
+                return;
+            }
             if needs_rebuild {
-                if let Some((_, _, _, old)) = self.marquee_tex.take() {
+                if let Some((_, _, _, _, old)) = self.marquee_tex.take() {
                     renderer.remove_image(old);
                 }
                 if let Some((tile_h, tex)) = upload_marquee_tile(gpu, renderer, &name, silver) {
-                    self.marquee_tex = Some((name, silver, tile_h, tex));
+                    self.marquee_tex = Some((name, silver, language, tile_h, tex));
                 }
             }
             if !silver {
@@ -130,8 +183,8 @@ impl ProfilesUi {
     pub(crate) fn marquee_for(&self, name: &str, silver: bool) -> Option<(ImageId, f32)> {
         self.marquee_tex
             .as_ref()
-            .filter(|(n, s, _, _)| n == name && *s == silver)
-            .map(|(_, _, h, id)| (*id, *h))
+            .filter(|(n, s, lang, _, _)| n == name && *s == silver && *lang == crate::i18n::current_language())
+            .map(|(_, _, _, h, id)| (*id, *h))
     }
 }
 
@@ -273,7 +326,8 @@ fn rasterize_rotated_text_rgba(phrase: &str, strip_w: f32, font_px_1x: f32, line
 
 fn rasterize_rotated_marquee_rgba(name: &str, silver: bool) -> (u32, u32, f32, Vec<u8>) {
     let display = if name.trim().is_empty() { crate::i18n::tr_str("LISTENER") } else { name.trim() };
-    let phrase = if crate::i18n::current_language() == crate::i18n::Language::Spanish { format!("TARJETA DE {display}   ·   ") } else { format!("{}'s CARD   ·   ", display) };
+    let card_label = crate::i18n::tr(format!("{display}'s CARD").into());
+    let phrase = format!("{card_label}   ·   ");
     let fg = if silver {
         Color::rgba(43.0 / 255.0, 43.0 / 255.0, 48.0 / 255.0, 0.78)
     } else {
@@ -329,9 +383,12 @@ fn upload_dots_tile(gpu: &Gpu, renderer: &mut Renderer) -> ImageId {
     renderer.upload_image_premul(gpu, sz, sz, &rgba)
 }
 
+fn rasterize_giant_tile() -> TextTile {
+    rasterize_rotated_text_rgba("MOCHY   ", 108.0, 108.0, 128.0, Color::hex(0x272727), 1.0)
+}
+
 fn upload_giant_tile(gpu: &Gpu, renderer: &mut Renderer) -> (f32, f32, ImageId) {
-    let strip_w = 108.0f32;
-    let (pw, ph, tile_h, rgba) = rasterize_rotated_text_rgba("MOCHY   ", strip_w, 108.0, 128.0, Color::hex(0x272727), 1.0);
+    let (pw, ph, tile_h, rgba) = rasterize_giant_tile();
     (pw as f32, tile_h, renderer.upload_image_premul(gpu, pw, ph, &rgba))
 }
 
@@ -582,7 +639,11 @@ pub(crate) fn id_card<'a>(ui: &mut Ui, mut props: IdCardProps<'_>) -> (El<'a>, C
 impl Shell {
     // the home greets with the active profile's name, the one the profile page shows and renaming changes, and with onboarding's name or the computer's when it has none
     pub(crate) fn refresh_greeting(&mut self) {
-        let name = self.profiles.active().map(|p| p.name.trim().to_string()).filter(|n| !n.is_empty());
+        let name = self.profiles.active().filter(|p| {
+            // The registry seeds the primary account with "You" when no OS name exists.
+            p.id != mochy_core::profiles::PRIMARY || p.name != "You" ||
+                self.settings.profile_name.trim() == "You" || super::settings_prefs::profile_name(&self.settings) == "You"
+        }).map(|p| p.name.trim().to_string()).filter(|n| !n.is_empty());
         let name = name.unwrap_or_else(|| super::settings_prefs::profile_name(&self.settings));
         self.home.set_greeting_name(&name);
     }

@@ -77,8 +77,8 @@ pub(crate) struct OnboardingUi {
     modal_at: Option<f32>,
     girl: Option<GirlTextures>,
     girl_motion: GirlMotion,
-    // crisp vector textures for the welcome swipe panel's outlined chevrons and display type
-    swipe_art: Option<(ImageId, ImageId)>,
+    // Crisp vector texture for the welcome swipe panel’s chevrons.
+    swipe_art: Option<ImageId>,
     // profile creator state + async avatar file picker
     pub username: String,
     username_seeded: bool,
@@ -103,8 +103,6 @@ pub(crate) struct OnboardingUi {
     swipe_vel: f32,
     completing: bool,
     exit_progress: f32,
-    // whether we already checked first-run auto-launch after settings + library landed
-    pub auto_checked: bool,
 }
 
 impl Default for OnboardingUi {
@@ -139,7 +137,6 @@ impl Default for OnboardingUi {
             swipe_vel: 0.0,
             completing: false,
             exit_progress: 0.0,
-            auto_checked: false,
         }
     }
 }
@@ -192,9 +189,8 @@ impl OnboardingUi {
             if let Some(girl) = self.girl.take() {
                 girl.dispose(renderer);
             }
-            if let Some((a, b)) = self.swipe_art.take() {
-                renderer.remove_image(a);
-                renderer.remove_image(b);
+            if let Some(chevrons) = self.swipe_art.take() {
+                renderer.remove_image(chevrons);
             }
             if let Some(av) = self.avatar_tex.take() {
                 renderer.remove_image(av);
@@ -288,6 +284,11 @@ impl OnboardingUi {
     pub(crate) fn covers_app(&self) -> bool {
         self.open && !self.completing
     }
+
+    pub(super) fn waiting_for_choice(&self, time: f32) -> bool {
+        self.covers_app() && self.step == Step::FirstTime && self.phone_modal == PhoneModal::Closed
+            && self.step_at.is_some_and(|start| time - start >= LAST_CARD_DELAY + CARD_DURATION)
+    }
 }
 
 pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, w: f32, h: f32, time: f32) {
@@ -304,7 +305,8 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let step_age = if shell.onboarding.pinned { 4.0 } else { (time - step_at).max(0.0) };
 
     // keep frames ticking smoothly while onboarding animations or timers are active
-    if anim || shell.onboarding.step == Step::Splash || shell.onboarding.phone_modal != PhoneModal::Closed {
+    if !shell.onboarding.waiting_for_choice(time)
+        && (anim || shell.onboarding.step == Step::Splash || shell.onboarding.phone_modal != PhoneModal::Closed) {
         ui.keep_moving();
     }
 
@@ -501,6 +503,9 @@ fn draw_splash(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &
 
 // screen 1, asks if this is the first time, yes goes to sync and no starts from scratch
 
+const LAST_CARD_DELAY: f32 = 0.36;
+const CARD_DURATION: f32 = 0.62;
+
 fn draw_first_time(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: &mut TextSystem, full: Rect, age: f32, time: f32, anim: bool) {
     if shell.onboarding.phone_modal == PhoneModal::Closed {
         if ui.clicked(id("ob-yes")) {
@@ -516,8 +521,8 @@ fn draw_first_time(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let (logo_a, logo_y) = stagger(age, 0.0, 0.55, 16.0, anim);
     let (h1_a, h1_y) = stagger(age, 0.10, 0.58, 20.0, anim);
     let (h2_a, h2_y) = stagger(age, 0.18, 0.58, 18.0, anim);
-    let (c1_a, c1_y) = stagger(age, 0.28, 0.62, 26.0, anim);
-    let (c2_a, c2_y) = stagger(age, 0.36, 0.62, 26.0, anim);
+    let (c1_a, c1_y) = stagger(age, 0.28, CARD_DURATION, 26.0, anim);
+    let (c2_a, c2_y) = stagger(age, LAST_CARD_DELAY, CARD_DURATION, 26.0, anim);
 
     let left_x = (full.w * 0.08).clamp(56.0, 112.0);
     let yes_card = choice_card(ui, id("ob-yes"), "phone", "Yes", "let's sync it").opacity(c1_a).offset(0.0, c1_y);
@@ -1242,17 +1247,13 @@ fn draw_welcome(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_system: 
     scene.push_clip(panel_rect, 72.0);
     scene.fill_corners(panel_rect, [72.0, 0.0, 0.0, 72.0], Color::hex(0x0f0f11));
     draw_dot_grid(scene, panel_rect, 22.0, 2.2, 0.15, time, anim);
-    if let Some((chev_tex, word_tex)) = shell.onboarding.swipe_art {
+    if let Some(chev_tex) = shell.onboarding.swipe_art {
         let wave = if anim { (time * 2.2).sin() * 7.0 } else { 0.0 };
         let chev_w = (panel_w * 1.05).min(480.0);
         let chev_h = chev_w * (220.0 / 480.0);
-        let chev_y = full.h * 0.24;
+        let chev_y = (full.h - chev_h) * 0.5;
         scene.image(chev_tex, Rect::new(panel_x + 48.0 + wave, chev_y, chev_w, chev_h), 0.0, 0.85 + 0.15 * swipe);
 
-        let word_w = (panel_w * 1.05).min(480.0);
-        let word_h = word_w * (180.0 / 480.0);
-        let word_y = chev_y + chev_h + 44.0;
-        scene.image(word_tex, Rect::new(panel_x + 56.0, word_y, word_w, word_h), 0.0, 0.78 + 0.22 * swipe);
     }
     scene.pop_clip();
     scene.pop_opacity();
@@ -1338,8 +1339,8 @@ fn lerp_color(a: Color, b: Color, t: f32) -> Color {
     Color::rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, a.a + (b.a - a.a) * t)
 }
 
-// draws the outlined chevrons and the big outlined LET for the welcome swipe panel
-fn upload_welcome_art(gpu: &Gpu, renderer: &mut Renderer) -> Option<(ImageId, ImageId)> {
+// Draw the outlined chevrons for the welcome swipe panel.
+fn upload_welcome_art(gpu: &Gpu, renderer: &mut Renderer) -> Option<ImageId> {
     let chev_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 220" width="960" height="440">
   <g fill="none" stroke="#FFFFFF" stroke-opacity="0.30" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round">
     <path d="M138 22 L42 96 C26 108 26 112 42 124 L138 198 C154 210 174 198 164 180 L88 110 L164 40 C174 22 154 10 138 22 Z"/>
@@ -1347,14 +1348,7 @@ fn upload_welcome_art(gpu: &Gpu, renderer: &mut Renderer) -> Option<(ImageId, Im
     <path d="M446 22 L350 96 C334 108 334 112 350 124 L446 198 C462 210 482 198 472 180 L396 110 L472 40 C482 22 462 10 446 22 Z"/>
   </g>
 </svg>"##;
-    let word_svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 180" width="960" height="360">
-  <g fill="none" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="3.2" stroke-linejoin="miter">
-    <path d="M22 18 H64 V126 H134 V162 H22 Z"/>
-    <path d="M162 18 H280 V52 H204 V72 H270 V106 H204 V128 H284 V162 H162 Z"/>
-    <path d="M306 18 H446 V54 H397 V162 H355 V54 H306 Z"/>
-  </g>
-</svg>"##;
-    Some((upload_svg(gpu, renderer, chev_svg, 960, 440)?, upload_svg(gpu, renderer, word_svg, 960, 360)?))
+    upload_svg(gpu, renderer, chev_svg, 960, 440)
 }
 
 fn upload_svg(gpu: &Gpu, renderer: &mut Renderer, svg: &str, w: u32, h: u32) -> Option<ImageId> {
@@ -1369,6 +1363,20 @@ fn upload_svg(gpu: &Gpu, renderer: &mut Renderer, svg: &str, w: u32, h: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_choice_rests_only_after_entrance_and_outside_pairing() {
+        let mut state = OnboardingUi { open: true, ..Default::default() };
+        state.go(Step::FirstTime, 3.0);
+        assert!(!state.waiting_for_choice(3.95));
+        assert!(state.waiting_for_choice(4.0));
+        state.open_modal(PhoneModal::Connect, 4.0);
+        assert!(!state.waiting_for_choice(5.0));
+        state.phone_modal = PhoneModal::Closed;
+        assert!(state.waiting_for_choice(5.0));
+        state.go(Step::Importer, 5.0);
+        assert!(!state.waiting_for_choice(7.0));
+    }
 
     #[test]
     fn step_and_modal_parsing_round_trips() {

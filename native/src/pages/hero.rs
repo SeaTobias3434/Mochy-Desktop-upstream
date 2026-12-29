@@ -16,6 +16,7 @@ const BLEED_H: f32 = 84.0;
 const SLIDE_SECS: f32 = 0.42;
 const AUTO_TURN_SECS: f32 = 5.5;
 const GACHA_AUTO_TURN_SECS: f32 = 11.0;
+const GACHA_LANDING_SECS: f32 = 1.1;
 
 // horizontal swipe threshold, silence needed to end momentum and minimum gap between turns
 const SWIPE_THRESHOLD: f32 = 46.0;
@@ -186,7 +187,7 @@ impl Gacha {
                 None
             }
             GachaPhase::Landed { started } => {
-                let bt = ((now - started) / 1.1).clamp(0.0, 1.0);
+                let bt = ((now - started) / GACHA_LANDING_SECS).clamp(0.0, 1.0);
                 if bt < 1.0 {
                     self.burst = bt;
                     self.pop = if bt < 0.14 {
@@ -284,7 +285,7 @@ impl Hero {
     }
 
     // advances animations, handles dot clicks, cta clicks, trackpad swipes, and auto-turn
-    pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, playing: bool, scroll_p: f32, now: f32) -> HeroAction {
+    pub fn update(&mut self, ui: &Ui, current: Option<&SongItem>, playing: bool, scroll_p: f32, now: f32, auto_turn: bool) -> HeroAction {
         let mut action = HeroAction::None;
         if let Some(won) = self.gacha.tick(now) {
             action = HeroAction::Play(won);
@@ -347,7 +348,7 @@ impl Hero {
 
         // auto-advance when idle, unhovered, and near the top of the page
         let gacha_busy = self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha && !matches!(self.gacha.phase, GachaPhase::Idle));
-        if self.cards.len() > 1 && self.slide.is_none() && !over_hero && scroll_p <= 0.08 && !gacha_busy {
+        if auto_turn && self.cards.len() > 1 && self.slide.is_none() && !over_hero && scroll_p <= 0.08 && !gacha_busy {
             let delay = if self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha) { GACHA_AUTO_TURN_SECS } else { AUTO_TURN_SECS };
             if now - self.last_turn >= delay {
                 self.step(1, now);
@@ -430,8 +431,8 @@ impl Hero {
         self.cards.get(self.index).and_then(|c| c.thumbnail.as_deref())
     }
 
-    // true while the hero itself is continuously animating (a slide or an active gacha spin)
-    pub fn is_animating(&self, scroll_y: f32, viewport_h: f32) -> bool {
+    // a visible slide, spin or landing effect needs another frame
+    pub fn is_animating(&self, scroll_y: f32, viewport_h: f32, now: f32) -> bool {
         let p = (scroll_y / Self::height(viewport_h).max(1.0)).clamp(0.0, 1.0);
         if p >= 0.99 {
             return false;
@@ -439,7 +440,12 @@ impl Hero {
         if self.slide.is_some() {
             return true;
         }
-        self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha) && (self.gacha.rolling() || self.gacha.burst > 0.0)
+        self.cards.get(self.index).is_some_and(|c| c.kind == CardKind::Gacha)
+            && match self.gacha.phase {
+                GachaPhase::Idle => false,
+                GachaPhase::Rolling { .. } => true,
+                GachaPhase::Landed { started } => now - started < GACHA_LANDING_SECS,
+            }
     }
 
     // seconds until the hero wants to auto-advance to the next card, when idle near the top
@@ -722,7 +728,7 @@ impl Hero {
                     let lbl = if res_playing { "Now playing" } else { "You got" };
                     (lbl.to_string(), None, format_song_title(res), res_playing)
                 }
-                _ => ("Quick mix".to_string(), None, crate::i18n::tr_str("Random plays").to_string(), false),
+                _ => (crate::i18n::tr_str("Quick mix").to_string(), None, crate::i18n::tr_str("Random plays").to_string(), false),
             }
         } else {
             let is_playing = playing && card.song.as_ref().is_some_and(|s| current.is_some_and(|c| c.id == s.id));
@@ -1144,7 +1150,7 @@ fn build_cards(greeting: &str, page: Option<&HomePage>, current: Option<&SongIte
             id: "gacha".to_string(),
             kind: CardKind::Gacha,
             title: "Random plays".to_string(),
-            reason: "Quick mix".to_string(),
+            reason: crate::i18n::tr_str("Quick mix").to_string(),
             subject: None,
             label_cover: None,
             round_label_cover: false,
@@ -1317,6 +1323,34 @@ mod tests {
         assert_eq!(cards[0].kind, CardKind::Greeting);
         assert_eq!(cards[1].kind, CardKind::Gacha);
         assert_eq!(cards[2].reason, "Listen again");
+    }
+
+    #[test]
+    fn gacha_requests_frames_only_during_the_slide_roll_and_landing() {
+        let pool: Vec<_> = (0..4).map(|i| sample_song(&format!("s{i}"), "Song")).collect();
+        let mut hero = Hero::new("Hello".into());
+        hero.sync(None, None, Personal { recent: None, gacha: &pool, picks: &[] }, 0.0);
+        let viewport_h = 800.0;
+        hero.go_to(1, 1.0);
+
+        assert!(hero.is_animating(0.0, viewport_h, 1.0));
+        let now = 1.0 + SLIDE_SECS + 0.1;
+        let ui = Ui::new();
+        hero.update(&ui, None, false, 0.0, now, true);
+        assert!(!hero.is_animating(0.0, viewport_h, now));
+        assert!(hero.next_auto_turn(0.0, viewport_h, now).is_some());
+
+        assert!(hero.gacha.start_roll(&pool, now).is_none());
+        assert!(hero.is_animating(0.0, viewport_h, now));
+        let landed = now + 6.0;
+        assert!(matches!(hero.update(&ui, None, false, 0.0, landed, true), HeroAction::Play(_)));
+        assert!(hero.is_animating(0.0, viewport_h, landed + 0.5));
+
+        let settled = landed + 1.2;
+        assert!(matches!(hero.update(&ui, None, false, 0.0, settled, true), HeroAction::None));
+        assert!(!hero.is_animating(0.0, viewport_h, settled));
+        assert!(hero.gacha.result.is_some());
+        assert!(hero.next_auto_turn(0.0, viewport_h, settled).is_none());
     }
 
     #[test]

@@ -38,6 +38,7 @@ impl<'c> Covers<'c> {
     }
 
     // everything someone asked for while the page was built, handed back once it's drawn
+    pub fn glare(&self,url:&str)->f32 { self.images.glare(url) }
     pub fn take(&mut self) -> Picks {
         Picks { picked: self.picked.take(), opened: self.opened.take(), menu: self.menu.take(), artist: self.artist.take(), category: self.category.take() }
     }

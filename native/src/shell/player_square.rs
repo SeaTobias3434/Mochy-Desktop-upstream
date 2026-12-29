@@ -32,9 +32,10 @@ pub(super) struct Card {
 }
 
 impl Card {
-    pub fn new(w: f32, h: f32) -> Self {
+    pub fn new(w: f32, h: f32, artwork_scale: f32) -> Self {
         let room = w * LYRICS_FROM;
-        let side = (room * SIDE_FRAC).min(h * HEIGHT_FRAC).min(h - INFO_GAP - INFO_H - MARGIN * 2.0).max(96.0);
+        let side = ((room * SIDE_FRAC).min(h * HEIGHT_FRAC) * artwork_scale)
+            .min(room - MARGIN * 2.0).min(h - INFO_GAP - INFO_H - MARGIN * 2.0).max(96.0);
         // centred in the window while the transport rests, nudged up only when the song under it wouldn't fit
         let y = ((h - side) * 0.5).min(h - MARGIN - INFO_H - INFO_GAP - side).max(MARGIN);
         let overflow = y + side + INFO_GAP + INFO_H + TRANSPORT_H + MARGIN - h;
@@ -56,12 +57,19 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     let lift = card.lift_room * controls_vis;
     let rect = shell.theme.placement(0).apply(Rect::new(card.x, card.y - lift, side, side), w, h);
     let still = cover_fade::cover(ui, id("fp-cover"), url, anim, |u| shell.images.get(&shell.backend, u, side, side, s));
-    let live = shell.yt_video_image.or(shell.canvas_image);
+    let live = shell.theme.cover_media(shell.yt_video_image, shell.canvas_image);
     let live_fade = ui.flag(sub(id("fp-canvas-fade"), song), live.is_some(), if anim { 0.45 } else { 0.0 });
     let pose = shell.theme.entrance(false, anim);
     scene.push_transform(pose.scale, (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5), (pose.x, pose.y));
     scene.push_opacity(pose.opacity);
     scene.soft(rect.translate(0.0, 18.0), RADIUS, 44.0, Color::BLACK.with_alpha(0.42));
+    if shell.theme.setting("coverStyle") == Some("layeredAlbum") {
+        let tint = shell.images.theme(url).unwrap_or(SURFACE);
+        for (offset, opacity) in [(14.0, 0.35), (7.0, 0.65)] {
+            let layer = Rect::new(rect.x + offset, rect.y + offset * 2.0, rect.w - offset * 2.0, rect.h - offset);
+            scene.fill(layer, RADIUS, tint.with_alpha(opacity));
+        }
+    }
     if still.gap() > 0.001 && live_fade < 0.999 {
         scene.fill(rect, RADIUS, SURFACE);
     }
@@ -76,12 +84,13 @@ pub(super) fn draw(shell: &mut Shell, ui: &mut Ui, scene: &mut Scene, text_syste
     scene.pop_transform();
 
     let top = card.y - lift + side + INFO_GAP;
-    let info = info(shell, ui, side, controls_vis);
-    ui.render(scene, text_system, info, shell.theme.placement(1).apply(Rect::new(card.x, top, side, (h - top).max(0.0)), w, h));
+    let info_rect = shell.theme.placement(1).apply(Rect::new(card.x, top, side, (h - top).max(0.0)), w, h);
+    let info = info(shell, ui, info_rect.w, controls_vis, s);
+    ui.render(scene, text_system, info, info_rect);
 }
 
 // the times over the seek bar, the title and who sang it centred under that, and the transport when it's awake
-fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32) -> El<'a> {
+fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32, density: f32) -> El<'a> {
     let (title, from) = match &shell.current {
         Some(s) => {
             let album = s.album.as_ref().map(|a| a.name.clone()).unwrap_or_default();
@@ -95,8 +104,10 @@ fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32) -> El<
     let info_id = id("fp-song-info");
     let lit = if shell.current.is_some() { hover(ui, info_id) } else { 0.0 };
     let press = if shell.current.is_some() { bounce(ui, info_id, 1.0, 0.985) } else { 1.0 };
-    let transport = transport_row(shell, ui).margin(10.0, 0.0, 0.0, 0.0).opacity(controls_vis * controls_vis).offset(0.0, 10.0 * (1.0 - controls_vis));
+    let transport = transport_row(shell, ui, side, density)
+        .margin(10.0, 0.0, 0.0, 0.0).opacity(controls_vis * controls_vis).offset(0.0, 10.0 * (1.0 - controls_vis));
     let inset = (side * 0.04).clamp(6.0, 18.0);
+    let inline = super::player::inline_lyric(shell);
 
     col()
         .w_full()
@@ -115,5 +126,6 @@ fn info<'a>(shell: &mut Shell, ui: &mut Ui, side: f32, controls_vis: f32) -> El<
                 .child(text(title, bold(15.5, TEXT).tracking(-0.02).lines(1).align(Align::Center)).w_full())
                 .child(text(from, font(14.0, Color::WHITE.with_alpha(0.68)).lines(1).align(Align::Center)).w_full()),
         )
+        .child_if(inline.is_some(), || text(inline.unwrap_or_default(), bold(13.0, TEXT).lines(1).align(Align::Center)).w_full())
         .child(transport)
 }

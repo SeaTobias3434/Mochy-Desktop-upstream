@@ -1,4 +1,4 @@
-// animated covers and artist banners ported from the phone, using apple music, tidal, boidu and koiiverse
+// animated covers and artist banners ported from the phone, using apple music, boidu and koiiverse
 
 use crate::backend::Wake;
 use crate::gfx::{Gpu, ImageId, Renderer};
@@ -21,13 +21,6 @@ pub const BANNER_LQ: (u32, u32) = (854, 480);
 const FALLBACK_APPLE_TOKEN: &str = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzkwODk0NTM2LCJleHAiOjE3OTY5NDI1MzYsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.VPhwMsGxew0uPgpC1HvhCyQmaWNI5AmJsCxSRT3NFlbF79Gtfdg2O1r-QZv6Gbj7lzYtCSxsmcVDbWA9ujHsHA";
 
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
-
-const TIDAL_INSTANCES: &[&str] = &[
-    "https://eu-central.monochrome.tf/",
-    "https://us-west.monochrome.tf/",
-    "https://arran.monochrome.tf/",
-    "https://api.monochrome.tf/",
-];
 
 const BOIDU_ALBUM_CANVAS: &str = "https://artwork.boidu.dev/";
 const KOIIVERSE_ARTIST_VIDEO: &str = "https://artwork-archivetune.koiiverse.cloud/";
@@ -297,7 +290,7 @@ async fn lookup_album_canvas_url(http: &reqwest::Client, title: &str, artist: &s
     found
 }
 
-// finds an animated cover url for a song via the phone's apple music and tidal providers
+// finds an animated cover url for a song via the remaining artwork providers
 async fn lookup_canvas_url(http: &reqwest::Client, title: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<String> {
     let clean_title = clean_song_title(title);
     let clean_artist = clean_artist_name(artist);
@@ -309,9 +302,6 @@ async fn lookup_canvas_url(http: &reqwest::Client, title: &str, artist: &str, al
         return cached;
     }
     let mut found = lookup_apple_song(http, &clean_title, &clean_artist, album, duration_sec).await;
-    if found.is_none() {
-        found = lookup_tidal(http, &clean_title, &clean_artist, album, duration_sec).await;
-    }
     if found.is_none() {
         if let Some(alb) = album.map(str::trim).filter(|a| a.chars().count() >= 2) {
             found = lookup_boidu_album(http, alb, &clean_artist).await;
@@ -741,56 +731,6 @@ fn extract_editorial_video(ev: &Value) -> Option<String> {
         }
     }
     extract_any_video(Some(ev))
-}
-
-async fn lookup_tidal(http: &reqwest::Client, title: &str, artist: &str, album: Option<&str>, duration_sec: Option<i64>) -> Option<String> {
-    let query = match album.filter(|a| !a.trim().is_empty()) {
-        Some(a) => format!("{artist} - {title} - {a}"),
-        None => format!("{artist} - {title}"),
-    };
-    for base in TIDAL_INSTANCES {
-        let Ok(resp) = http
-            .get(format!("{base}search/"))
-            .query(&[("s", query.as_str())])
-            .timeout(Duration::from_secs(6))
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(root) = resp.json::<Value>().await else { continue };
-        let Some(items) = find_tracks_items(&root) else { continue };
-        for track in items {
-            let t_title = track.get("title").and_then(Value::as_str).unwrap_or("");
-            if !same_song(t_title, title) {
-                continue;
-            }
-            let artists_ok = track
-                .get("artists")
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().filter_map(|a| a.get("name").and_then(Value::as_str)).any(|n| same_artist(n, artist)));
-            if !artists_ok {
-                continue;
-            }
-            let track_secs = track.get("duration").and_then(Value::as_f64);
-            if !close_duration(track_secs, duration_sec) {
-                continue;
-            }
-            if let Some(vc) = track.pointer("/album/videoCover").and_then(Value::as_str) {
-                let parts: Vec<&str> = vc.split('-').collect();
-                if parts.len() == 5 {
-                    return Some(format!(
-                        "https://resources.tidal.com/videos/{}/{}/{}/{}/{}/1280x1280.mp4",
-                        parts[0], parts[1], parts[2], parts[3], parts[4]
-                    ));
-                }
-            }
-        }
-    }
-    None
 }
 
 // boidu's album motion cover endpoint from the phone

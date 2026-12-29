@@ -84,6 +84,7 @@ pub(crate) struct Scroll {
     pub offset: f32,
     pub target: f32,
     pub max: f32,
+    show_arrows: bool,
     // the scrollbar from the last frame, where its track runs and how tall its thumb is, for dragging
     pub bar_top: f32,
     pub bar_len: f32,
@@ -110,7 +111,19 @@ const SWIPE_PAUSE: f32 = 0.25;
 // how far a swipe travels before it picks sideways or up and down for good
 const AXIS_SLOP: f32 = 4.0;
 
+fn arrow_id(row: Id, right: bool) -> Id {
+    sub(row, 0xa770 + right as u64)
+}
+
+struct RowDrag {
+    row: Id,
+    start_x: f32,
+    offset: f32,
+    moved: bool,
+}
+
 pub struct Ui {
+    row_drag: Option<RowDrag>,
     pub input: Input,
     pub icons: Icons,
     hits: Vec<Hit>,
@@ -159,6 +172,7 @@ impl Ui {
     pub fn new() -> Self {
         Self {
             input: Input::default(),
+            row_drag: None,
             icons: Icons::new(),
             hits: Vec::new(),
             next_hits: Vec::new(),
@@ -221,9 +235,29 @@ impl Ui {
                 self.press_at = pointer;
             }
             self.active = self.pressed_on.take().unwrap_or(self.hot);
+            self.row_drag = self.press_at.and_then(|(x, y)| {
+                let hit = self.hits.iter().rev().find(|h| h.scroll == Some(Axis::X) && h.rect.contains(x, y))?;
+                let state = self.scrolls.get(&hit.id)?;
+                (state.max > 0.5 && !self.input.touching).then_some(RowDrag {
+                    row: hit.id, start_x: x, offset: state.offset, moved: false,
+                })
+            });
             if self.focused.is_some() && self.active != self.focused {
                 self.focused = None;
                 self.selected_text = None;
+            }
+        }
+        // Capture the original row even when the pointer leaves it or releases between frames.
+        if let (Some(drag), Some((x, _))) = (&mut self.row_drag, pointer) {
+            let dx = drag.start_x - x;
+            drag.moved |= dx.abs() >= 6.0;
+            if drag.moved {
+                self.active = None;
+                if let Some(s) = self.scrolls.get_mut(&drag.row) {
+                    s.offset = (drag.offset + dx).clamp(0.0, s.max);
+                    s.target = s.offset;
+                    self.wheeled.insert(drag.row, time);
+                }
             }
         }
         if self.input.released {
@@ -232,6 +266,23 @@ impl Ui {
                 self.clicked = self.active;
             }
             self.active = None;
+        }
+        if !self.input.down {
+            self.row_drag = None;
+        }
+        for (&id, state) in &mut self.scrolls {
+            state.show_arrows = rows == Some(id) && !self.row_drag.as_ref().is_some_and(|d| d.moved);
+        }
+        if let (Some(row), Some(click)) = (rows, self.clicked) {
+            for right in [false, true] {
+                if click == arrow_id(row, right) {
+                    if let (Some(s), Some(hit)) = (self.scrolls.get_mut(&row), self.hits.iter().find(|h| h.id == row && h.scroll == Some(Axis::X))) {
+                        let step = hit.rect.w * 0.8;
+                        s.target = (s.target + if right { step } else { -step }).clamp(0.0, s.max);
+                        self.wheeled.insert(row, time);
+                    }
+                }
+            }
         }
 
         // trackpad swipes apply directly so scrolling tracks the fingers one to one with no rubber band lag
@@ -382,6 +433,15 @@ impl Ui {
     // the screen box of whatever element was clicked this frame, so detail pages can grow right out of the tapped card
     pub fn clicked_rect(&self) -> Option<Rect> {
         self.clicked.and_then(|id| self.rect(id))
+    }
+
+    pub(crate) fn clicked_id(&self) -> Option<Id> {
+        self.clicked
+    }
+
+    // The current layout is available before end() swaps the hit buffers.
+    pub(crate) fn rendered_rect(&self, id: Id) -> Option<Rect> {
+        self.next_hits.iter().rev().find(|hit| hit.id == id).map(|hit| hit.full)
     }
 
     pub fn focus(&mut self, id: Id) {
@@ -691,6 +751,30 @@ fn backspaced_text(value: &str, selected: Option<Range<usize>>) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn horizontal_rows_distinguish_clicks_drags_and_arrows() {
+        for (button, end, expected, clicked) in [
+            (8, 48.0, 20.0, true),
+            (8, 10.0, 60.0, false),
+            (8, -100.0, 100.0, false),
+            (super::arrow_id(7, true), 50.0, 100.0, true),
+            (super::arrow_id(7, false), 50.0, 0.0, true),
+        ] {
+            let mut ui = Ui::new();
+            let rect = Rect::new(0.0, 0.0, 100.0, 80.0);
+            ui.scrolls.insert(7, Scroll { max: 100.0, offset: 20.0, target: 20.0, ..Scroll::default() });
+            ui.hits.push(super::Hit { id: 7, rect, full: rect, scroll: Some(super::Axis::X), passive: true });
+            ui.hits.push(super::Hit { id: button, rect, full: rect, scroll: None, passive: false });
+            ui.input.moved(50.0, 30.0);
+            ui.pointer_button(true);
+            ui.input.moved(end, 30.0);
+            ui.pointer_button(false);
+            ui.begin(1.0, 0.016);
+            assert_eq!(ui.scrolls[&7].target, expected);
+            assert_eq!(ui.clicked(button), clicked);
+        }
+    }
+
     #[test]
     fn a_scrub_released_outside_the_bar_commits_the_clamped_position() {
         let mut ui = Ui::new();

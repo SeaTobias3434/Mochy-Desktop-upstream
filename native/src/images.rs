@@ -5,6 +5,9 @@ use crate::gfx::{Color, Gpu, ImageId, Renderer};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+pub(crate) mod playlist_covers;
+pub(crate) const MONOCHROME_LOGO: &str = "mochy://providers/monochrome.png";
+
 // covers come in sizes rounded up to this, so a window that changes scale a pixel doesn't fetch everything again
 const PIXEL_STEP: f32 = 32.0;
 
@@ -159,6 +162,7 @@ impl Images {
     }
 
     fn lookup(&mut self, backend: &Backend, url: &str, pw: u32, ph: u32, kind: Copy) -> Option<(ImageId, u32, u32)> {
+        let url = display_url(url);
         let key = cache_key(pw, ph, kind, url);
         match self.slots.get_mut(&key) {
             Some(Slot::Ready { id, width, height, used, .. }) => {
@@ -176,18 +180,17 @@ impl Images {
     }
 
     pub fn grid(&self, url: &str) -> Option<&[f32]> {
-        let key = cache_key(0, 0, Copy::Sharp, url).url_hash;
-        self.grids.get(&key).map(Vec::as_slice)
+        self.grids.get(&url_hash(display_url(url))).map(Vec::as_slice)
     }
 
     // the cover's theme colour once a square copy of it has been seen
     pub fn theme(&self, url: &str) -> Option<Color> {
-        self.themes.get(&cache_key(0, 0, Copy::Sharp, url).url_hash).copied()
+        self.themes.get(&url_hash(display_url(url))).copied()
     }
 
     // 0 until a sharp copy of the cover has landed, then how white its bottom is
     pub fn glare(&self, url: &str) -> f32 {
-        self.glares.get(&cache_key(0, 0, Copy::Sharp, url).url_hash).copied().unwrap_or(0.0)
+        self.glares.get(&url_hash(display_url(url))).copied().unwrap_or(0.0)
     }
 
     pub fn loading(&self) -> usize {
@@ -335,6 +338,10 @@ impl Images {
             }
         }
     }
+}
+
+fn display_url(url: &str) -> &str {
+    playlist_covers::spanish_variant(url, crate::i18n::current_language()).unwrap_or(url)
 }
 
 // youtube's covers come at any size you ask for, the same picture scaled on their side and sent as jpeg

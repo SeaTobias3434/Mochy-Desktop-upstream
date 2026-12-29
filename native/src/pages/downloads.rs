@@ -15,6 +15,7 @@ pub(crate) enum Action {
     RetryLyrics(Option<String>),
     ImportLyrics(SongItem),
     SaveCovers,
+    RemovePlaylist(String),
     Ungroup(String),
 }
 
@@ -97,7 +98,7 @@ pub(crate) fn view<'a>(ui: &mut Ui, covers: &mut super::Covers<'_>, downloads: &
             }
             Status::Failed(message) => {
                 details = details.child(text(tr_str("Download failed"), bold(12.0, TEXT)))
-                    .child(text(crate::i18n::tr_exact(message).unwrap_or(message).to_string(), font(12.0, TEXT_SECONDARY)));
+                    .child(text(crate::i18n::tr(message.as_str().into()).into_owned(), font(12.0, TEXT_SECONDARY)));
                 if ui.clicked(retry) {
                     action = Some(Action::Retry(song.clone()));
                 }
@@ -128,6 +129,7 @@ pub(crate) fn view<'a>(ui: &mut Ui, covers: &mut super::Covers<'_>, downloads: &
 fn playlist_view<'a>(ui: &mut Ui, covers: &mut super::Covers<'_>, playlist: &DownloadPlaylist, tracks: &HashMap<&str, &Download>) -> (El<'a>, Option<Action>) {
     let play = id(&format!("offline-playlist-play-{}", playlist.id));
     let retry = id(&format!("offline-playlist-retry-{}", playlist.id));
+    let remove = id(&format!("offline-playlist-remove-{}", playlist.id));
     let ungroup = id(&format!("offline-playlist-ungroup-{}", playlist.id));
     let mut ready = 0;
     let mut active = 0;
@@ -143,12 +145,12 @@ fn playlist_view<'a>(ui: &mut Ui, covers: &mut super::Covers<'_>, playlist: &Dow
     let total = playlist.songs.len();
     let missing = supported_count - ready - active;
     let unavailable = total - supported_count;
-    let mut status = format!("{ready}/{total} {}", tr_str("available offline"));
+    let mut status = format!("{} {ready}/{total}", tr_str("Offline:"));
     if active > 0 {
         status.push_str(&format!(" · {active} {}", tr_str("in progress")));
     }
     if unavailable > 0 {
-        status.push_str(&format!(" · {unavailable} {}", tr_str("not downloadable")));
+        status.push_str(&format!(" · {} {unavailable}", tr_str("Unavailable for download:")));
     }
     let action = if ready > 0 && ui.clicked(play) {
         let songs = playlist.songs.iter().filter(|song| supported(song))
@@ -156,6 +158,8 @@ fn playlist_view<'a>(ui: &mut Ui, covers: &mut super::Covers<'_>, playlist: &Dow
         Some(Action::Play(songs, 0))
     } else if missing > 0 && ui.clicked(retry) {
         Some(Action::RetryPlaylist(playlist.clone()))
+    } else if ui.clicked(remove) {
+        Some(Action::RemovePlaylist(playlist.id.clone()))
     } else if ui.clicked(ungroup) {
         Some(Action::Ungroup(playlist.id.clone()))
     } else {
@@ -169,7 +173,8 @@ fn playlist_view<'a>(ui: &mut Ui, covers: &mut super::Covers<'_>, playlist: &Dow
         .child(row().gap(8.0).wrap()
             .child_if(ready > 0, || button(ui, play, if ready == total { "Play playlist" } else { "Play downloaded songs" }))
             .child_if(missing > 0, || button(ui, retry, "Retry missing songs"))
-            .child(button(ui, ungroup, "Ungroup playlist")));
+            .child(button(ui, ungroup, "Ungroup playlist"))
+            .child(button(ui, remove, "Remove playlist download")));
     (card, action)
 }
 

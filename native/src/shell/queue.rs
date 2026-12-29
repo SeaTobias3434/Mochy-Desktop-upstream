@@ -32,7 +32,7 @@ struct Shown {
 struct Placed(bool);
 
 // top is how far down the list starts, and bottom keeps the last rows clear of the corner buttons
-pub(super) fn view<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, top: f32, bottom: f32) -> El<'a> {
+pub(super) fn view<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, top: f32, bottom: f32, open: bool) -> El<'a> {
     // the clear and cross clicks land before the rows are built, so the list shows the queue as it is now
     if ui.clicked(id("fpq-clear")) {
         shell.clear_history();
@@ -76,7 +76,7 @@ pub(super) fn view<'a>(shell: &mut Shell, ui: &mut Ui, scale: f32, top: f32, bot
         let shift = ui.reorder_shift(&drag, k, item.key, PITCH);
         list = list.child(song_row(shell, ui, scale, item, 1.0, false, Some((shift, drag.lifts(k)))));
     }
-    place_on_now(ui, shell.queue_open, list_id, now_id);
+    place_on_now(ui, open, list_id, now_id);
     col().w_full().h_full().pad(top, 0.0, 0.0, 0.0).child(list)
 }
 

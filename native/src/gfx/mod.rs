@@ -13,6 +13,9 @@ mod progressive;
 mod renderer;
 mod runtime;
 mod scene;
+mod software;
+#[cfg(windows)]
+pub(crate) mod gdi;
 mod schedule;
 mod text;
 
@@ -103,6 +106,16 @@ fn gpu_attempts(windows: bool, requested: Option<wgpu::Backends>, env_power: Opt
         if force_software {
             return vec![GpuAttempt { backends: wgpu::Backends::DX12, power: wgpu::PowerPreference::None, fallback: true }];
         }
+        // On Win32 DX12 may accept the adapter but fail creating every pipeline.
+        // Try both Vulkan power preferences first. Keep explicit overrides intact.
+        if cfg!(target_arch = "x86") {
+            return vec![
+                GpuAttempt { backends: wgpu::Backends::VULKAN, power: pref, fallback: false },
+                GpuAttempt { backends: wgpu::Backends::VULKAN, power: alt, fallback: false },
+                GpuAttempt { backends: wgpu::Backends::DX12, power: pref, fallback: false },
+                GpuAttempt { backends: wgpu::Backends::DX12, power: wgpu::PowerPreference::None, fallback: true },
+            ];
+        }
         return vec![
             GpuAttempt { backends: wgpu::Backends::DX12, power: pref, fallback: false },
             GpuAttempt { backends: wgpu::Backends::DX12, power: alt, fallback: false },
@@ -160,6 +173,56 @@ fn device_for(adapter: &wgpu::Adapter, on_error: Arc<dyn Fn(String) + Send + Syn
     // a bad frame should log what went wrong, not take the whole app down
     device.on_uncaptured_error(Arc::new(move |e| on_error(format!("gpu error: {e}"))));
     Ok((device, queue))
+}
+
+// Installer-only workload. Exercise our compositing path without opening the user's
+// library, creating a window, playing audio or waiting for network artwork.
+#[cfg(windows)]
+pub(crate) fn probe_frame_time(gpu: &Gpu) -> Option<std::time::Duration> {
+    use std::time::{Duration, Instant};
+    let mut text = TextSystem::new();
+    let mut renderer = Renderer::new(gpu, &text);
+    let mut scene = Scene::new();
+    let (w, h) = (1280, 720);
+    let surface = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("installer graphics probe"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let mut samples = [Duration::ZERO; 20];
+    let start = Instant::now();
+    for frame in 0..24 {
+        let begin = Instant::now();
+        scene.begin(w as f32, h as f32, 1.0);
+        let phase = frame as f32 * 0.1;
+        let bounds = Rect::new(0.0, 0.0, w as f32, h as f32);
+        scene.push_layer(Layer::new(bounds).blur(24.0));
+        for i in 0..6 {
+            let a = i as f32 + phase;
+            scene.fill(Rect::new(420.0 + a.cos()*400.0, 160.0 + a.sin()*200.0, 440.0, 420.0),
+                150.0, Color::rgba(0.4, 0.3, 0.7, 0.6));
+        }
+        scene.pop_layer();
+        for i in 0..24 {
+            let x = 24.0 + (i % 8) as f32 * 158.0 + phase.sin()*8.0;
+            let y = 20.0 + (i / 8) as f32 * 210.0;
+            scene.fill(Rect::new(x,y,138.0,138.0),12.0,Color::rgba(0.2,0.2,0.4,0.9));
+            for row in 0..2 {
+                scene.fill(Rect::new(x,y+150.0+row as f32*18.0,110.0,9.0),4.0,Color::rgba(0.8,0.8,0.8,0.8));
+            }
+        }
+        scene.backdrop(Backdrop::blur(Rect::new(0.0,610.0,1280.0,110.0),16.0));
+        renderer.render_to(gpu, &mut scene, &mut text, w, h, &surface, wgpu::SurfaceColorSpace::Srgb);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        // Exclude pipeline warmup and wait for actual GPU completion on every sample.
+        if frame >= 4 { samples[frame-4] = begin.elapsed(); }
+        if start.elapsed() > Duration::from_secs(3) { return None; }
+    }
+    samples.sort_unstable();
+    Some(samples[17])
 }
 
 impl Gpu {
@@ -260,6 +323,13 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_arch = "x86")]
+    fn win32_prefers_vulkan() {
+        assert_eq!(gpu_attempts(true, None, None, false)[0].backends, wgpu::Backends::VULKAN);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "x86"))]
     fn windows_defaults_to_dx12_before_vulkan_and_warp_fallback() {
         let plan = gpu_attempts(true, None, None, false);
         assert_eq!(plan.len(), 4);

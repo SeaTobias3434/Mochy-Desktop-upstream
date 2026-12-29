@@ -227,7 +227,9 @@ fn own_row(kind: Kind, look: Look, title: &str, items: Vec<YTItem>) -> Option<Ro
 // a youtube shelf kept the phone's way, trending and community shelves go since home has its own, and so does a shelf the filter emptied
 fn cleaned(section: &FeedSection, hide: bool) -> Option<FeedSection> {
     let title = section.title.to_lowercase();
-    if title.contains("trending") || title.contains("community") {
+    if ["trending", "community", "comunidad", "communauté", "comunidade", "커뮤니티"]
+        .iter().any(|label| title.contains(label))
+    {
         return None;
     }
     let items = tidy(section.items.iter().cloned(), hide, usize::MAX);
@@ -261,7 +263,10 @@ fn with_items(section: &FeedSection, items: Vec<YTItem>) -> FeedSection {
 
 // the phone also knows it by its three-row grid under your avatar, which the core crate doesn't keep, so the title it is
 fn is_speed_dial(section: &FeedSection) -> bool {
-    section.title.trim().eq_ignore_ascii_case("speed dial")
+    matches!(
+        section.title.trim().to_lowercase().as_str(),
+        "speed dial" | "acceso rápido" | "accès rapide" | "discagem rápida" | "스피드 다이얼"
+    )
 }
 
 // a shelf at least three quarters videos is a video row, and its title says which (ArtistVideos.feedShelfKind)
