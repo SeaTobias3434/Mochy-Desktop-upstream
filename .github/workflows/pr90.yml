@@ -1,0 +1,39 @@
+name: Tests
+
+on:
+  push:
+    branches: [ci/pr90-platforms]
+
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            core
+            native
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpulse-dev libdbus-1-dev libasound2-dev libudev-dev libfontconfig1-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libvulkan-dev pkg-config build-essential
+      - name: Test the core crate
+        run: cargo test --manifest-path core/Cargo.toml --locked --all-targets --no-fail-fast -- --test-threads=2
+      - name: Test the native crate
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path native/Cargo.toml --locked --all-targets --no-fail-fast -- --test-threads=2
+
