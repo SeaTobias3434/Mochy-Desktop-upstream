@@ -35,6 +35,29 @@
 ---
 
 
+## Bento and music providers (1.0.9 proposal)
+
+Bento moves playback controls to the bottom and keeps navigation in a compact sidebar. Browse rows with the arrows or drag them horizontally. In Settings, adjust transitions in the audio lab or choose a graphics profile under Personalization.
+
+![Bento search and playback controls](docs/capturas/buscar.png)
+
+Monochrome is enabled by default. See [music providers](modules/README.md) for profile settings, verification and the optional Streamer server. Windows setup also packages the YouTube panel.
+
+> [!WARNING]
+> **Experimental modules.** The module system is still being tested. Full compatibility across modules, providers and configurations has not been implemented. Installation, authentication or playback may fail. When reporting a problem, include the app version, module version and operating system. Remove tokens and personal data from logs.
+
+<details>
+<summary>Español · Bento, proveedores y compatibilidad</summary>
+
+Bento agrupa los controles de reproducción en la parte inferior. En Ajustes puedes personalizar el perfil gráfico y las transiciones de audio. Monochrome viene activado por defecto. Consulta la [guía de proveedores](modules/README.md).
+
+**Los módulos están en fase de pruebas.** Aún no se ha implementado la compatibilidad completa. La instalación, el inicio de sesión o la reproducción pueden fallar con algunas combinaciones de módulos y proveedores.
+
+![Ajustes de personalización](docs/capturas/ajustes.png)
+![Selección de perfil gráfico en Windows](docs/capturas/graficos.png)
+
+</details>
+
 ## Hhhh-how t..tt.to installl????
 
 1. Open the [latest release](https://github.com/ryukeicii/Mochy-Desktop/releases/latest).
