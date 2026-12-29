@@ -1,0 +1,15 @@
+{
+  "id": "monochrome",
+  "name": "Monochrome",
+  "version": "1.1.0",
+  "description": "Verifica tu sesión en la ventana de Monochrome para reproducir desde Conductor o configura tu propio servidor Streamer.",
+  "settings": [
+    {"key":"streamer","label":"Personal Streamer URL (HTTPS, optional)","type":"text","default":""}
+  ],
+  "base": "https://conductor.monochrome.st",
+  "resources": [
+    "search",
+    "stream",
+    "metadata"
+  ]
+}
