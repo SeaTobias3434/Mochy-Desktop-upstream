@@ -237,7 +237,7 @@ pub struct PlayerMirror {
     #[serde(default)]
     pub shuffle: bool,
     #[serde(default)]
-    pub repeat: bool,
+    pub repeat: u8,
     // this computer's own volume, 0 to 1, so a steering phone's slider starts where it really is
     #[serde(default = "full_volume")]
     pub volume: f32,
@@ -248,6 +248,22 @@ pub struct PlayerMirror {
 
 fn full_volume() -> f32 {
     1.0
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+struct HandoffModes {
+    shuffle: Option<bool>,
+    repeat: Option<u64>,
+}
+
+impl HandoffModes {
+    fn read(state: &Value, fallback: &Value) -> Self {
+        let repeat = |value: &Value| value["repeat"].as_u64().filter(|mode| *mode <= 2);
+        Self {
+            shuffle: state["shuffle"].as_bool().or_else(|| fallback["shuffle"].as_bool()),
+            repeat: repeat(state).or_else(|| repeat(fallback)),
+        }
+    }
 }
 
 // the backup cloud a phone handed over and how far this computer has got with it, kept in Cloud.json
@@ -979,7 +995,7 @@ impl LinkHub {
             "upNext": up_next,
             "liked": mirror.liked,
             "shuffle": mirror.shuffle,
-            "repeat": if mirror.repeat { 1 } else { 0 },
+            "repeat": mirror.repeat,
             "volume": mirror.volume,
             "style": "FLAGSHIP",
             "styles": [],
@@ -1218,14 +1234,15 @@ impl LinkHub {
         }
         self.emit("link://command", json!({ "type": "play", "songs": songs, "index": index,
             "position": position as f64 / 1000.0, "handoff": token, "staged": paused || source_index.is_some() }));
-        let ready: Result<(f64, bool), String> = async {
+        let ready: Result<_, String> = async {
             let song = &songs[index].id;
             let mirror = self.wait_local_play(&token, song, position).await?;
             if let Some(source_index) = source_index {
                 let stopped = self.pause_peer(&device.id, &device.name, song, Some(source_index)).await?;
-                Ok((stopped["position"].as_i64().unwrap_or(position).max(0) as f64 / 1000.0, !paused))
+                let final_position = stopped["position"].as_i64().unwrap_or(position).max(0) as f64 / 1000.0;
+                Ok((final_position, !paused, HandoffModes::read(body, &stopped)))
             } else {
-                Ok((mirror.position, !paused))
+                Ok((mirror.position, !paused, HandoffModes::read(body, &Value::Null)))
             }
         }.await;
         self.finish_local_play(&token, ready.as_ref().ok().copied());
@@ -1257,8 +1274,12 @@ impl LinkHub {
         }).await.map_err(|_| "This computer didn't confirm playback. Try again.".to_string())?
     }
 
-    fn finish_local_play(&self, token: &str, activate: Option<(f64, bool)>) {
-        self.emit("link://command", json!({ "type": "finishHandoff", "handoff": token, "activate": activate }));
+    fn finish_local_play(&self, token: &str, state: Option<(f64, bool, HandoffModes)>) {
+        self.emit("link://command", json!({
+            "type": "finishHandoff", "handoff": token,
+            "activate": state.map(|(position, playing, _)| (position, playing)),
+            "modes": state.map(|(_, _, modes)| modes),
+        }));
     }
 
     async fn restore_remote(&self, previous: Option<RemoteView>) {
@@ -1318,17 +1339,21 @@ impl LinkHub {
             eq_options.push(json!({ "value": eq_preset, "label": "Custom" }));
         }
         let transition = pref_get(&s.prefs, &["playback", "transition"]).and_then(Value::as_str).unwrap_or("gapless");
-        let crossfade_secs = pref_get(&s.prefs, &["playback", "crossfadeSecs"])
+        let secs_key = if transition == "crossmix" { "crossmixSecs" } else { "crossfadeSecs" };
+        let crossfade_secs = if transition == "autoCrossfade" { 5.0 } else {
+            pref_get(&s.prefs, &["playback", secs_key])
+            .or_else(|| pref_get(&s.prefs, &["playback", "crossfadeSecs"]))
             .and_then(Value::as_f64)
             .unwrap_or(6.0)
-            .clamp(1.0, 12.0);
+            .clamp(1.0, 20.0)
+        };
         json!([
             { "key": "eqEnabled", "section": "Audio Lab", "title": "Equalizer", "type": "switch", "value": eq_enabled },
             { "key": "eqPreset", "section": "Audio Lab", "title": "Equalizer preset", "type": "choice", "value": eq_preset, "options": eq_options },
             { "key": "transition", "section": "Playback", "title": "Song transition", "type": "choice", "value": transition,
-              "options": [{ "value": "gapless", "label": "Gapless" }, { "value": "crossfade", "label": "Crossfade" }] },
+              "options": [{ "value": "gapless", "label": "Gapless" }, { "value": "autoCrossfade", "label": "Automatic crossfade" }, { "value": "crossfade", "label": "Manual crossfade" }, { "value": "crossmix", "label": "CrossMix" }] },
             { "key": "crossfadeSeconds", "section": "Playback", "title": "Crossfade length", "type": "seconds",
-              "value": crossfade_secs, "min": 1.0, "max": 12.0, "step": 1.0 },
+              "value": crossfade_secs, "min": 1.0, "max": 20.0, "step": 1.0 },
             { "key": "normalize", "section": "Playback", "title": "Even out loudness", "type": "switch", "value": s.normalize_volume },
             { "key": "audioQuality", "section": "YouTube", "title": "Audio quality", "type": "choice",
               "value": if s.high_quality_audio { "HIGH" } else { "LOW" },
@@ -1396,13 +1421,14 @@ impl LinkHub {
                     pref_set(&mut s, &["audioLab", "eq", "enabled"], json!(true));
                 }
             }
-            ("transition", _, _, Some(v)) if v == "gapless" || v == "crossfade" => {
+            ("transition", _, _, Some(v)) if matches!(v.as_str(), "gapless" | "autoCrossfade" | "crossfade" | "crossmix") => {
                 pref_set(&mut s, &["playback", "transition"], Value::String(v));
             }
             ("crossfadeSeconds", _, Some(v), _) => {
-                let secs = v.clamp(1.0, 12.0).round();
-                pref_set(&mut s, &["playback", "crossfadeSecs"], json!(secs));
-                pref_set(&mut s, &["playback", "transition"], json!("crossfade"));
+                let secs = v.clamp(1.0, 20.0).round();
+                let transition = pref_get(&s.prefs, &["playback", "transition"]).and_then(Value::as_str);
+                let key = if transition == Some("crossmix") { "crossmixSecs" } else { "crossfadeSecs" };
+                pref_set(&mut s, &["playback", key], json!(secs));
             }
             ("audioQuality", _, _, Some(v)) if v == "HIGH" || v == "LOW" => {
                 s.high_quality_audio = v == "HIGH";
@@ -2573,7 +2599,9 @@ impl LinkHub {
     }
 
     // Keep local playback and the current controller active until the destination is ready.
-    pub async fn hand_over(&self, id: &str, songs: Vec<SongItem>, index: usize, position: f64, paused: bool) -> Result<String, String> {
+    pub async fn hand_over(&self, id: &str, playback: PlayerMirror) -> Result<String, String> {
+        let PlayerMirror { queue: songs, index, position, playing, shuffle, repeat, .. } = playback;
+        let paused = !playing;
         let _guard = self.handover.try_lock().map_err(|_| "A playback transfer is already in progress.")?;
         let device = self.store.read().await.devices.iter().find(|d| d.id == id).cloned().ok_or("Not paired")?;
         if device.kind == "tv" {
@@ -2598,7 +2626,10 @@ impl LinkHub {
         let token = uuid::Uuid::new_v4().to_string();
         let wire: Vec<_> = window.iter().map(|song| song_to_wire(song, None)).collect();
         let requested_ms = (position.max(0.0) * 1_000.0) as i64;
-        let body = json!({ "songs": wire, "index": start, "position": requested_ms, "handoff": token, "stage": staged });
+        let body = json!({
+            "songs": wire, "index": start, "position": requested_ms, "handoff": token,
+            "stage": staged, "shuffle": shuffle, "repeat": repeat,
+        });
         self.call_device(id, &device.name, "/play", Some(body)).await?;
         if staged {
             tokio::time::timeout(Duration::from_secs(18), async {
@@ -2699,7 +2730,7 @@ impl LinkHub {
             let playing = latest["playWhenReady"].as_bool().or_else(|| latest["playing"].as_bool()).unwrap_or(false);
             let stopped = if playing { self.pause_peer(id, &device.name, &first.id, now["index"].as_i64()).await? } else { latest };
             let final_position = stopped["position"].as_i64().unwrap_or(position).max(0) as f64 / 1000.0;
-            Ok((final_position, playing))
+            Ok((final_position, playing, HandoffModes::read(&now, &stopped)))
         }.await;
         self.finish_local_play(&token, result.as_ref().ok().copied());
         if result.is_err() {
@@ -3163,9 +3194,11 @@ mod tests {
                     "/play" => {
                         let body = req.json();
                         let at = body["index"].as_u64().unwrap() as usize;
-                        // Android can pick a different next item while shuffle is active.
+                        let songs = &body["songs"];
                         *now = json!({ "song": body["songs"][at], "playing": true, "position": body["position"],
-                            "duration": 90000, "index": at, "upNext": [{"index": at + 1, "song": {"id": "shuffled"}}] });
+                            "duration": 90000, "index": at, "songs": songs,
+                            "shuffle": body["shuffle"], "repeat": body["repeat"],
+                            "upNext": [{"index": at + 1, "song": songs[at + 1]}] });
                         Response::ok()
                     }
                     "/control" if req.json()["action"] == "pause" => {
@@ -3189,11 +3222,18 @@ mod tests {
     async fn pc_to_android_preserves_selected_track_and_position_with_shuffle() {
         let (hub, device, _server, state) = test_phone().await;
         let songs = ["pc-previous", "pc-track", "pc-next"].map(|id| song_from_wire(&json!({"id": id})).unwrap());
-        hub.hand_over(&device.id, songs.to_vec(), 1, 28.5, false).await.unwrap();
+        hub.hand_over(&device.id, PlayerMirror {
+            queue: songs.to_vec(), index: 1, position: 28.5, playing: true,
+            shuffle: true, repeat: 2, ..PlayerMirror::default()
+        }).await.unwrap();
         let now = state.lock().await;
         assert_eq!(now["song"]["id"], "pc-track");
         assert_eq!(now["position"], 28500);
         assert_eq!(now["index"], 1);
+        assert_eq!(now["shuffle"], true);
+        assert_eq!(now["repeat"], 2);
+        assert_eq!(now["songs"].as_array().unwrap().iter().map(|song| song["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["pc-previous", "pc-track", "pc-next"]);
         assert_eq!(hub.remote.read().await.as_ref().unwrap().song.as_ref().unwrap().id, "pc-track");
     }
 
@@ -3207,6 +3247,7 @@ mod tests {
             let mut snapshot = source.lock().await;
             snapshot["songs"] = json!(songs);
             snapshot["queueIndex"] = json!(4);
+            snapshot["repeat"] = json!(2);
         }
         hub.remote_start(&device.id).await.unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3232,12 +3273,15 @@ mod tests {
         assert_eq!(source.lock().await["playing"], false);
         let completed = rx.recv().await.unwrap();
         assert_eq!(completed["activate"], json!([35.42, true]));
+        assert_eq!(completed["modes"]["repeat"], 2);
         assert!(hub.remote.read().await.is_none());
     }
 
     #[tokio::test]
     async fn android_play_on_pc_is_acknowledged_only_after_the_pc_can_play() {
         let (hub, device, _server, source) = test_phone().await;
+        source.lock().await["shuffle"] = json!(true);
+        source.lock().await["repeat"] = json!(0);
         // The desktop had previously been steering the phone.
         hub.remote_start(&device.id).await.unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -3253,13 +3297,17 @@ mod tests {
         let play = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
         assert_eq!(play["position"], 35.0);
         assert_eq!(play["staged"], true);
+        assert_eq!(play["songs"][1]["id"], "phone-next");
         assert_eq!(source.lock().await["playing"], true);
         assert!(!response.is_finished());
         hub.update_player(PlayerMirror { song: song_from_wire(&play["songs"][0]), handoff: play["handoff"].as_str().map(str::to_owned),
             ready: true, playing: false, position: 35.1, duration: 90.0, ..PlayerMirror::default() }).await;
         assert_eq!(response.await.unwrap().status, 200);
         assert_eq!(source.lock().await["playing"], false);
-        assert_eq!(rx.recv().await.unwrap()["activate"], json!([35.42, true]));
+        let completed = rx.recv().await.unwrap();
+        assert_eq!(completed["activate"], json!([35.42, true]));
+        assert_eq!(completed["modes"]["shuffle"], true);
+        assert_eq!(completed["modes"]["repeat"], 0);
         assert!(hub.remote.read().await.is_none());
     }
 
@@ -3269,6 +3317,7 @@ mod tests {
         hub.update_player(PlayerMirror {
             song: song_from_wire(&json!({"id": "pc-track"})),
             up_next: vec![song_from_wire(&json!({"id": "pc-next"})).unwrap()],
+            repeat: 2,
             ready: true, playing: true, position: 24.0, duration: 95.0, index: 8, ..PlayerMirror::default()
         }).await;
         let now = hub.now_json(None).await;
@@ -3276,6 +3325,7 @@ mod tests {
         assert_eq!(queue[0]["id"], "pc-track");
         assert_eq!(queue[1]["id"], "pc-next");
         assert_eq!(now["index"], 8);
+        assert_eq!(now["repeat"], 2);
         assert!(now["position"].as_i64().unwrap() >= 24_000);
         assert_eq!(now["playing"], true);
 

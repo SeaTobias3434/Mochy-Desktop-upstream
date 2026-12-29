@@ -172,6 +172,12 @@ pub struct MonthRecap {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlayerSession {
+    #[serde(default)]
+    pub exhausted: bool,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub unshuffled: Option<Vec<SongItem>>,
     pub queue: Vec<SongItem>,
     pub index: usize,
     pub position: f64,

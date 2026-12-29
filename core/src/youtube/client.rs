@@ -17,6 +17,7 @@ pub struct YouTubeClient {
     pub platform: Option<&'static str>,
     pub own_visitor_id: bool,
     pub send_origin_headers: bool,
+    pub(crate) language: &'static str,
 }
 
 impl YouTubeClient {
@@ -38,6 +39,7 @@ impl YouTubeClient {
         platform: None,
         own_visitor_id: false,
         send_origin_headers: true,
+        language: "en",
     };
 
     pub const WEB: YouTubeClient = YouTubeClient {
@@ -55,6 +57,7 @@ impl YouTubeClient {
         platform: None,
         own_visitor_id: false,
         send_origin_headers: true,
+        language: "en",
     };
 
     pub const VISION_OS: YouTubeClient = YouTubeClient {
@@ -72,6 +75,7 @@ impl YouTubeClient {
         platform: Some("MOBILE"),
         own_visitor_id: true,
         send_origin_headers: false,
+        language: "en",
     };
 
     pub const IPAD_OS: YouTubeClient = YouTubeClient {
@@ -89,6 +93,7 @@ impl YouTubeClient {
         platform: None,
         own_visitor_id: false,
         send_origin_headers: false,
+        language: "en",
     };
 
     pub fn context(&self, visitor_data: Option<&str>) -> Value {
@@ -96,7 +101,7 @@ impl YouTubeClient {
             "clientName": self.name,
             "clientVersion": self.version,
             "gl": "US",
-            "hl": "en",
+            "hl": self.language,
         });
         if let Some(map) = client.as_object_mut() {
             if let Some(cs) = self.client_screen {
@@ -155,6 +160,16 @@ impl YouTubeClient {
 #[cfg(test)]
 mod tests {
     use super::YouTubeClient;
+
+    #[test]
+    fn localized_browsing_keeps_the_same_catalog_region() {
+        let client = YouTubeClient { language: "es", ..YouTubeClient::WEB_REMIX };
+        let context = client.context(Some("CgtTest"));
+        assert_eq!(context["client"]["hl"], "es");
+        assert_eq!(context["client"]["gl"], "US");
+        assert_eq!(context["client"]["visitorData"], "CgtTest");
+        assert_eq!(YouTubeClient::WEB_REMIX.context(None)["client"]["hl"], "en");
+    }
 
     #[test]
     fn vision_os_uses_native_youtube_origin_and_no_browser_headers() {

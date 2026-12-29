@@ -102,6 +102,11 @@ pub struct Module {
 }
 
 impl Module {
+    // Only compiled providers use this namespace. Imported IDs always start with web. or zip.
+    pub fn is_builtin(&self) -> bool {
+        self.id == "builtin.monochrome"
+    }
+
     pub fn plays_songs(&self) -> bool {
         (self.has_http_endpoint("search") || self.has_http_endpoint("stream"))
             && self.resources.iter().any(|r| r == "search" || r == "stream")
@@ -209,7 +214,25 @@ pub fn save(dir: &Path, modules: &[Module]) -> Result<(), String> {
     crate::storage::atomic_write(&store_path(dir), json.as_bytes()).map_err(|_| "Couldn't save the modules.".to_string())
 }
 
-pub fn replace(dir: &Path, modules: &mut Vec<Module>, replacement: Module) -> Result<(), String> {
+pub fn replace(dir: &Path, modules: &mut Vec<Module>, mut replacement: Module) -> Result<(), String> {
+    // Reinstalling a module must not reset compatible user preferences. Do not
+    // copy removed settings or values that the new manifest no longer accepts.
+    if let Some(previous) = modules.iter().find(|module| module.id == replacement.id) {
+        for setting in &replacement.settings {
+            if let Some(value) = previous.values.get(&setting.key) {
+                let same_kind = previous.settings.iter().any(|old| old.key == setting.key && old.kind == setting.kind);
+                let valid = match setting.kind.as_str() {
+                    "select" => setting.options.contains(value),
+                    "toggle" => matches!(value.as_str(), "true" | "false"),
+                    "text" => true,
+                    _ => false,
+                };
+                if same_kind && valid {
+                    replacement.values.entry(setting.key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
+    }
     let mut next = modules.clone();
     next.retain(|module| module.id != replacement.id);
     if replacement.enabled && replacement.theme.is_some() {
@@ -416,6 +439,16 @@ fn find_bundled_shader(m: &Value, dest: &Path, extracted: &[(String, PathBuf)]) 
         .map(|(_, path)| path.clone())
 }
 
+/// Parse an embedded provider without extracting an archive or reading a profile.
+pub fn builtin_provider(manifest: &'static str) -> Module {
+    let m: Value = serde_json::from_str(manifest).expect("invalid bundled provider manifest");
+    let base = manifest_base(&m).expect("missing bundled provider endpoint");
+    let mut provider = parse_manifest(&m, &base, None, None).expect("invalid bundled provider");
+    provider.id = format!("builtin.{}", m["id"].as_str().unwrap());
+    provider.added_at = 0;
+    provider
+}
+
 fn manifest_base(m: &Value) -> Option<String> {
     for key in ["base", "baseUrl", "url", "api", "apiUrl", "endpoint", "server"] {
         if let Some(s) = m.get(key).and_then(Value::as_str).map(str::trim).filter(|s| is_http(s)) {
@@ -583,23 +616,7 @@ pub async fn find_stream(http: &reqwest::Client, module: &Module, track: &Track)
     query.extend(module.params());
     let found: Value = http.get(search_url).query(&query).timeout(ASK_TIMEOUT).send().await.ok()?.json().await.ok()?;
     let tracks = found.get("tracks").or_else(|| found.get("results")).and_then(Value::as_array)?;
-    let wanted = norm(&track.title);
-    let best = tracks.iter().filter_map(|t| {
-        let title = norm(t.get("title")?.as_str()?);
-        let artist = norm(t.get("artist").and_then(Value::as_str).unwrap_or(""));
-        if !(title.contains(&wanted) || wanted.contains(&title)) {
-            return None;
-        }
-        // a live take or a remix runs a different length, so the length has to agree too
-        let length = t.get("duration").and_then(Value::as_f64);
-        if let (Some(have), Some(want)) = (length, track.duration_secs) {
-            if (have - want as f64).abs() > 4.0 {
-                return None;
-            }
-        }
-        let artist_ok = artist.is_empty() || norm(&track.artist).split(' ').any(|w| w.len() > 1 && artist.contains(w));
-        artist_ok.then_some(t)
-    }).next()?;
+    let best = tracks.iter().find(|candidate| matches_recording(track, candidate))?;
     let direct = best.get("streamURL").or_else(|| best.get("streamUrl")).and_then(Value::as_str).map(str::to_string);
     let (url, format) = match direct {
         Some(u) => (u, String::new()),
@@ -621,12 +638,32 @@ pub async fn find_stream(http: &reqwest::Client, module: &Module, track: &Track)
     Some(Found { url, module: module.name.clone(), format })
 }
 
+pub fn matches_recording(track: &Track, candidate: &Value) -> bool {
+    let title = candidate["title"].as_str().map(norm).unwrap_or_default();
+    let artist = candidate["artist"].as_str().map(norm).unwrap_or_default();
+    let length = candidate["duration"].as_f64();
+    !title.is_empty() && title == norm(&track.title)
+        && !artist.is_empty() && artist == norm(&track.artist)
+        && track.duration_secs.zip(length).is_some_and(|(want, have)| want > 0 && have > 0.0 && (have - want as f64).abs() <= 2.0)
+}
+
 fn norm(s: &str) -> String {
     s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn alternative_requires_matching_version_artist_and_duration() {
+        let track = super::Track { title: "Fixture".into(), artist: "Test artist".into(), album: None, duration_secs: Some(120) };
+        let matches = |title: &str, artist: &str, duration: i64| super::matches_recording(&track, &serde_json::json!({"title":title, "artist":artist, "duration":duration}));
+        assert!(matches("Fixture", "TEST ARTIST", 121));
+        assert!(!matches("Fixture live", "Test artist", 120));
+        assert!(!matches("Fixture", "Other artist", 120));
+        assert!(!matches("Fixture", "Test artist", 130));
+        assert!(!super::matches_recording(&track, &serde_json::json!({"title":"Fixture", "artist":"Test artist"})));
+    }
+
     #[test]
     fn public_catalog_keeps_valid_modules_and_accepts_an_empty_catalog() {
         let entries = super::parse_catalog(br#"{"modules":[

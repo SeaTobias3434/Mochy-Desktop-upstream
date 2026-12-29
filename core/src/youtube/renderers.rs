@@ -315,7 +315,7 @@ pub fn two_row_item(renderer: &Json) -> Option<YTItem> {
             .to_string();
         return Some(YTItem::Playlist(PlaylistItem {
             id,
-            title,
+            title: renderer.get("title").text().unwrap_or(title),
             author: subtitle.first().map(|r| r.text.clone()),
             song_count_text: if subtitle.len() > 2 {
                 subtitle.last().map(|r| r.text.clone())

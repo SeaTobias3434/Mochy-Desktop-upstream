@@ -1,6 +1,7 @@
 use crate::youtube::client::YouTubeClient;
 use crate::youtube::json::Json;
 use crate::youtube::models::*;
+use crate::youtube::localization;
 use crate::youtube::proxy;
 use crate::youtube::renderers;
 use crate::youtube::search::{self, Candidate, ParsedYouTubeUrl};
@@ -23,10 +24,15 @@ pub struct InnerTube {
     visitor_mint_lock: tokio::sync::Mutex<()>,
     stream_cache: RwLock<HashMap<String, StreamInfo>>,
     proxy_port: RwLock<u16>,
+    browse_language: fn() -> &'static str,
 }
 
 impl InnerTube {
     pub fn new() -> Arc<Self> {
+        Self::with_browse_language(|| "en")
+    }
+
+    pub fn with_browse_language(browse_language: fn() -> &'static str) -> Arc<Self> {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
@@ -49,7 +55,15 @@ impl InnerTube {
             visitor_mint_lock: tokio::sync::Mutex::new(()),
             stream_cache: RwLock::new(HashMap::new()),
             proxy_port: RwLock::new(0),
+            browse_language,
         })
+    }
+
+    fn browse_client(&self) -> YouTubeClient {
+        YouTubeClient {
+            language: (self.browse_language)(),
+            ..YouTubeClient::WEB_REMIX
+        }
     }
 
     // fresh client used only when playback recovery needs brand new sockets without interrupting lyrics, covers or browsing
@@ -200,7 +214,7 @@ impl InnerTube {
             .post(&url)
             .header("Content-Type", "application/json")
             .header("User-Agent", client.user_agent)
-            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Accept-Language", if client.language == "en" { "en-US,en;q=0.9" } else { client.language })
             .header("X-Goog-Api-Format-Version", client.api_format_version)
             .header("X-YouTube-Client-Name", client.id)
             .header("X-YouTube-Client-Version", client.version);
@@ -239,8 +253,9 @@ impl InnerTube {
         if let Some(p) = params {
             body["params"] = json!(p);
         }
+        let client = self.browse_client();
         let response = self
-            .post("browse", &YouTubeClient::WEB_REMIX, body, &[])
+            .post("browse", &client, body, &[])
             .await?;
         let section_list = response
             .get("contents")
@@ -275,7 +290,7 @@ impl InnerTube {
             .get("contents")
             .array()
             .iter()
-            .filter_map(renderers::section)
+            .filter_map(|section| localization::section(section, client.language))
             .collect();
 
         Ok(HomePage {
@@ -286,10 +301,11 @@ impl InnerTube {
     }
 
     pub async fn home_continuation(&self, token: &str) -> Result<HomePage, String> {
+        let client = self.browse_client();
         let response = self
             .post(
                 "browse",
-                &YouTubeClient::WEB_REMIX,
+                &client,
                 json!({}),
                 &[("continuation", token), ("ctoken", token)],
             )
@@ -301,7 +317,7 @@ impl InnerTube {
             .get("contents")
             .array()
             .iter()
-            .filter_map(renderers::section)
+            .filter_map(|section| localization::section(section, client.language))
             .collect();
         Ok(HomePage {
             chips: Vec::new(),
@@ -724,10 +740,11 @@ impl InnerTube {
     }
 
     pub async fn artist(&self, browse_id: &str) -> Result<ArtistPage, String> {
+        let client = self.browse_client();
         let response = self
             .post(
                 "browse",
-                &YouTubeClient::WEB_REMIX,
+                &client,
                 json!({ "browseId": browse_id }),
                 &[],
             )
@@ -791,7 +808,7 @@ impl InnerTube {
             sections: contents
                 .array()
                 .iter()
-                .filter_map(renderers::section)
+                .filter_map(|section| localization::section(section, client.language))
                 .collect(),
         })
     }
@@ -802,10 +819,11 @@ impl InnerTube {
         } else {
             format!("VL{}", playlist_id)
         };
+        let client = self.browse_client();
         let response = self
             .post(
                 "browse",
-                &YouTubeClient::WEB_REMIX,
+                &client,
                 json!({ "browseId": browse_id }),
                 &[],
             )
@@ -847,7 +865,7 @@ impl InnerTube {
         Ok(PlaylistPage {
             playlist: PlaylistItem {
                 id: playlist_id.to_string(),
-                title,
+                title: localization::playlist_title(playlist_id, title, client.language),
                 author: header.get("straplineTextOne").text(),
                 song_count_text: header
                     .get("secondSubtitle")
@@ -868,10 +886,11 @@ impl InnerTube {
         &self,
         token: &str,
     ) -> Result<(Vec<SongItem>, Option<String>), String> {
+        let client = self.browse_client();
         let response = self
             .post(
                 "browse",
-                &YouTubeClient::WEB_REMIX,
+                &client,
                 json!({}),
                 &[("continuation", token), ("ctoken", token)],
             )
@@ -913,8 +932,9 @@ impl InnerTube {
         if let Some(p) = params {
             body["params"] = json!(p);
         }
+        let client = self.browse_client();
         let response = self
-            .post("browse", &YouTubeClient::WEB_REMIX, body, &[])
+            .post("browse", &client, body, &[])
             .await?;
         let contents = response
             .get("contents")
@@ -927,7 +947,7 @@ impl InnerTube {
             .get("contents");
         let mut items = Vec::new();
         for content in contents.array() {
-            if let Some(sec) = renderers::section(&content) {
+            if let Some(sec) = localization::section(&content, client.language) {
                 items.extend(sec.items);
             }
             let grid = content.get("gridRenderer").get("items");
@@ -936,7 +956,7 @@ impl InnerTube {
                     if let Some(parsed) =
                         renderers::two_row_item(&item.get("musicTwoRowItemRenderer"))
                     {
-                        items.push(parsed);
+                        items.push(localization::item(parsed, client.language));
                     }
                 }
             }
@@ -946,11 +966,29 @@ impl InnerTube {
 
     // the moods and genres page search opens on, each grid's title and its tiles
     pub async fn moods_and_genres(&self) -> Result<Vec<MoodSection>, String> {
+        self.moods_and_genres_with_client(&self.browse_client()).await
+    }
+
+    pub(crate) async fn genres_for_recommendations(&self) -> Result<(Vec<MoodSection>, Vec<MoodSection>), String> {
+        let client = self.browse_client();
+        if client.language == "en" {
+            return Ok((self.moods_and_genres_with_client(&client).await?, Vec::new()));
+        }
+
+        // Genre matching uses English names. Match localized labels by their browse endpoints.
+        let (english, localized) = tokio::join!(
+            self.moods_and_genres_with_client(&YouTubeClient::WEB_REMIX),
+            self.moods_and_genres_with_client(&client),
+        );
+        Ok((english?, localized.unwrap_or_default()))
+    }
+
+    async fn moods_and_genres_with_client(&self, client: &YouTubeClient) -> Result<Vec<MoodSection>, String> {
         self.ensure_visitor_data().await;
         let response = self
             .post(
                 "browse",
-                &YouTubeClient::WEB_REMIX,
+                client,
                 json!({ "browseId": "FEmusic_moods_and_genres" }),
                 &[],
             )
@@ -981,7 +1019,7 @@ impl InnerTube {
                     .filter_map(|button| {
                         let endpoint = button.get("clickCommand").get("browseEndpoint");
                         Some(MoodItem {
-                            title: button.get("buttonText").text()?,
+                            title: localization::category_title(button.get("buttonText").text()?, client.language),
                             stripe_color: button.get("solid").get("leftStripeColor").int(),
                             browse_id: endpoint.get("browseId").string()?,
                             params: endpoint.get("params").string(),
@@ -1129,8 +1167,9 @@ impl InnerTube {
 
     // the shelves on a song's related tab, songs, albums, artists and playlists like it
     pub async fn related(&self, browse_id: &str) -> Result<Vec<FeedSection>, String> {
+        let client = self.browse_client();
         let response = self
-            .post("browse", &YouTubeClient::WEB_REMIX, json!({ "browseId": browse_id }), &[])
+            .post("browse", &client, json!({ "browseId": browse_id }), &[])
             .await?;
         Ok(response
             .get("contents")
@@ -1138,7 +1177,7 @@ impl InnerTube {
             .get("contents")
             .array()
             .iter()
-            .filter_map(renderers::section)
+            .filter_map(|section| localization::section(section, client.language))
             .collect())
     }
 
@@ -1175,11 +1214,21 @@ impl InnerTube {
         prefer_high_quality: bool,
         quality: Option<&str>,
     ) -> Result<StreamInfo, String> {
+        self.resolve_audio(video_id, prefer_high_quality, quality, true).await
+    }
+
+    pub async fn native_stream(&self, video_id: &str, high: bool) -> Result<StreamInfo, String> {
+        self.resolve_audio(video_id, high, None, false).await
+    }
+
+    async fn resolve_audio(&self, video_id: &str, prefer_high_quality: bool, quality: Option<&str>, proxy: bool) -> Result<StreamInfo, String> {
+        // Native playback reads original bytes. Keep its links separate by quality and from CoreMedia.
+        let key = if proxy { video_id.to_owned() } else { format!("native:{prefer_high_quality}:{video_id}") };
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        if let Some(cached) = self.stream_cache.read().await.get(video_id).cloned() {
+        if let Some(cached) = self.stream_cache.read().await.get(&key).cloned() {
             if cached.expires_at_unix > now_unix {
                 return Ok(cached);
             }
@@ -1206,10 +1255,10 @@ impl InnerTube {
             };
             let (whole, patched_init) = tokio::join!(
                 self.serves_whole_song(&info, size),
-                self.fetch_patched_init(&info, init_end)
+                async { if proxy { self.fetch_patched_init(&info, init_end).await } else { None } }
             );
-            if !whole {
-                reasons.push(format!("{}: only serves the start of the song", client.name));
+            if let Err(reason) = whole {
+                reasons.push(format!("{}: {reason}", client.name));
                 continue;
             }
             info.patched_init = patched_init;
@@ -1222,7 +1271,7 @@ impl InnerTube {
                 };
                 cache.remove(&oldest);
             }
-            cache.insert(video_id.to_string(), info.clone());
+            cache.insert(key, info.clone());
             return Ok(info);
         }
 
@@ -1237,7 +1286,11 @@ impl InnerTube {
     }
 
     pub async fn invalidate_stream(&self, video_id: &str) {
-        self.stream_cache.write().await.remove(video_id);
+        let mut cache = self.stream_cache.write().await;
+        cache.remove(video_id);
+        for high in [true, false] {
+            cache.remove(&format!("native:{high}:{video_id}"));
+        }
     }
 
     pub async fn stream_cache_len(&self) -> usize {
@@ -1288,24 +1341,38 @@ impl InnerTube {
     }
 
     // ipad links answer 403 past their first megabyte, and webkit then plays silence until the song's full length
-    async fn serves_whole_song(&self, info: &StreamInfo, size: Option<u64>) -> bool {
+    async fn serves_whole_song(&self, info: &StreamInfo, size: Option<u64>) -> Result<(), String> {
         // without a size, ask well past that first megabyte, where a song shorter than that answers 416
         let (byte, size_known) = match size {
             Some(s) if s > 1 => (s - 1, true),
             _ => (2 * 1024 * 1024, false),
         };
-        let mut req = self
-            .play_http()
-            .get(&info.url)
-            .header("Range", format!("bytes={}-{}", byte, byte))
-            .timeout(Duration::from_secs(8));
-        for (k, v) in &info.headers {
-            req = req.header(k, v);
+        // Keep both attempts within the original eight-second probe budget.
+        for attempt in 0..2 {
+            let mut req = self.play_http().get(&info.url)
+                .header("Range", format!("bytes={byte}-{byte}"))
+                .timeout(Duration::from_millis(3900));
+            for (k, v) in &info.headers {
+                req = req.header(k, v);
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() || (!size_known && status.as_u16() == 416) {
+                        return Ok(());
+                    }
+                    if attempt > 0 || !(status.is_server_error() || status.as_u16() == 408) {
+                        return Err(format!("audio range request returned HTTP {}", status.as_u16()));
+                    }
+                }
+                Err(err) if attempt > 0 || !(err.is_timeout() || err.is_connect() || err.is_request()) => {
+                    return Err("Network error checking the audio range".into());
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        match req.send().await {
-            Ok(resp) => resp.status().is_success() || (!size_known && resp.status().as_u16() == 416),
-            Err(_) => false,
-        }
+        unreachable!()
     }
 
     // fetch the fMP4 init segment (ftyp + moov) and zero its header durations so CoreMedia doesn't double-count them
@@ -1513,25 +1580,31 @@ impl InnerTube {
 
     // resolves an adaptive h.264 mp4 video stream for pure rust playback in the player cover
     pub async fn video_stream(&self, video_id: &str, high_quality: bool) -> Result<VideoStreamInfo, String> {
+        use futures_util::StreamExt;
         let max_height = if high_quality { 720 } else { 480 };
         let clients = [YouTubeClient::VISION_OS, YouTubeClient::IPAD_OS];
         for client in &clients {
             let Ok(response) = self.player_with_retry(client, video_id).await else { continue };
-            let Some(picked) = self.pick_video_stream(&response, client, video_id, max_height) else { continue };
-            if self.serves_whole_url(&picked.url, &picked.headers, picked.content_length).await {
-                return Ok(picked);
+            let candidates = self.video_stream_candidates(&response, client, video_id, max_height);
+            // Probe a few advertised streams together while keeping their quality preference.
+            let mut probes = futures_util::stream::iter(candidates).map(|candidate| async move {
+                self.serves_whole_url(&candidate.url, &candidate.headers, candidate.content_length)
+                    .await.then_some(candidate)
+            }).buffered(4);
+            while let Some(candidate) = probes.next().await {
+                if let Some(candidate) = candidate { return Ok(candidate); }
             }
         }
         Err("Couldn't find a playable H.264 video stream.".into())
     }
 
-    fn pick_video_stream(
+    fn video_stream_candidates(
         &self,
         response: &Json,
         client: &YouTubeClient,
         video_id: &str,
         max_height: u32,
-    ) -> Option<VideoStreamInfo> {
+    ) -> Vec<VideoStreamInfo> {
         let formats = response.get("streamingData").get("adaptiveFormats").array();
         let mut h264: Vec<(u32, u32, &Json)> = formats
             .iter()
@@ -1546,44 +1619,30 @@ impl InnerTube {
                 (h >= 240).then_some((h, br, f))
             })
             .collect();
-        if h264.is_empty() {
-            return None;
-        }
         // prefer the sharpest stream up to max_height, falling back to the smallest available above it
         h264.sort_by_key(|(h, br, _)| (*h, *br));
-        let chosen = h264
-            .iter()
-            .rev()
-            .find(|(h, _, _)| *h <= max_height)
-            .or_else(|| h264.first())?;
-        let f = &chosen.2;
-        let url = f.get("url").string()?;
-        let width = f.get("width").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
-        let height = chosen.0;
-        let fps = f.get("fps").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(30);
-        let range = |name: &str| -> Option<(u64, u64)> {
-            let obj = f.get(name);
-            let s = obj.get("start").int().and_then(|v| u64::try_from(v).ok())?;
-            let e = obj.get("end").int().and_then(|v| u64::try_from(v).ok())?;
-            (e >= s).then_some((s, e))
-        };
-        let duration = f
-            .get("approxDurationMs")
-            .double()
-            .map(|ms| ms / 1000.0)
-            .or_else(|| response.get("videoDetails").get("lengthSeconds").double());
-        Some(VideoStreamInfo {
-            video_id: video_id.to_string(),
-            url,
-            headers: client.stream_headers(),
-            width,
-            height,
-            fps,
-            init_range: range("initRange"),
-            index_range: range("indexRange"),
-            content_length: f.get("contentLength").int().and_then(|v| u64::try_from(v).ok()),
-            duration,
-        })
+        let split = h264.partition_point(|(height, _, _)| *height <= max_height);
+        h264[..split].iter().rev().chain(&h264[split..]).filter_map(|&(height, _, f)| {
+            let range = |name: &str| -> Option<(u64, u64)> {
+                let obj = f.get(name);
+                let start = obj.get("start").int().and_then(|v| u64::try_from(v).ok())?;
+                let end = obj.get("end").int().and_then(|v| u64::try_from(v).ok())?;
+                (end >= start).then_some((start, end))
+            };
+            Some(VideoStreamInfo {
+                video_id: video_id.to_string(),
+                url: f.get("url").string()?,
+                headers: client.stream_headers(),
+                width: f.get("width").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(0),
+                height,
+                fps: f.get("fps").int().and_then(|v| u32::try_from(v).ok()).unwrap_or(30),
+                init_range: Some(range("initRange")?),
+                index_range: Some(range("indexRange")?),
+                content_length: f.get("contentLength").int().and_then(|v| u64::try_from(v).ok()),
+                duration: f.get("approxDurationMs").double().map(|ms| ms / 1000.0)
+                    .or_else(|| response.get("videoDetails").get("lengthSeconds").double()),
+            })
+        }).collect()
     }
 
     // checks that a stream url serves bytes near the end instead of cutting off after the first megabyte
@@ -2038,6 +2097,77 @@ fn split_artists(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_cache_separates_quality_and_invalidates_both() {
+        let tube = InnerTube::new();
+        for high in [false, true] {
+            let info = serde_json::from_value(json!({
+                "url": high.to_string(), "proxyUrl": "", "headers": {}, "codec": "AAC",
+                "expiresAtUnix": 4102444800_i64, "isHls": false, "formatLabel": ""
+            })).unwrap();
+            tube.stream_cache.write().await.insert(format!("native:{high}:fixture"), info);
+        }
+        for high in [true, false] {
+            assert_eq!(tube.native_stream("fixture", high).await.unwrap().url, high.to_string());
+        }
+        assert!(tube.cached_stream("fixture").await.is_none());
+        tube.invalidate_stream("fixture").await;
+        assert_eq!(tube.stream_cache_len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn audio_probe_recovers_from_transient_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let info: StreamInfo = serde_json::from_value(json!({
+            "url": format!("http://{}/audio", listener.local_addr().unwrap()),
+            "proxyUrl": "", "headers": {}, "codec": "AAC", "expiresAtUnix": 0,
+            "isHls": false, "formatLabel": ""
+        })).unwrap();
+        let server = tokio::spawn(async move {
+            for answer in [
+                "503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                "206 Partial Content\r\nContent-Range: bytes 99-99/100\r\nContent-Length: 1\r\n\r\nx",
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 4096];
+                let mut used = 0;
+                while !request[..used].ends_with(b"\r\n\r\n") {
+                    let n = socket.read(&mut request[used..]).await.unwrap();
+                    assert!(n > 0);
+                    used += n;
+                }
+                assert!(String::from_utf8_lossy(&request[..used]).contains("bytes=99-99"));
+                socket.write_all(format!("HTTP/1.1 {answer}").as_bytes()).await.unwrap();
+            }
+        });
+        InnerTube::new().serves_whole_song(&info, Some(100)).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn video_candidates_keep_lower_qualities_and_require_decoder_ranges() {
+        let format = |height, bitrate, has_index| {
+            let mut data = serde_json::json!({
+                "mimeType": "video/mp4; codecs=\"avc1.64001F\"",
+                "url": "https://example.com/video",
+                "height": height, "bitrate": bitrate,
+                "initRange": { "start": "0", "end": "127" },
+            });
+            if has_index { data["indexRange"] = serde_json::json!({ "start": "128", "end": "255" }); }
+            data
+        };
+        let response = Json(serde_json::json!({ "streamingData": { "adaptiveFormats": [
+            format(1080, 2000, true), format(480, 900, true),
+            format(720, 1200, false), format(360, 600, true), format(720, 800, true),
+        ] }}));
+        let client = InnerTube::new();
+        let heights = |max| client.video_stream_candidates(&response, &YouTubeClient::VISION_OS, "example", max)
+            .into_iter().map(|item| item.height).collect::<Vec<_>>();
+        assert_eq!(heights(720), [720, 480, 360, 1080]);
+        assert_eq!(heights(480), [480, 360, 720, 1080]);
+    }
 
     // a real song's link before and after playback starts fresh, the second asked anew and served over the new connections
     #[tokio::test]

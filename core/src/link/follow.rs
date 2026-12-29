@@ -7,7 +7,12 @@ use serde_json::{json, Map, Value};
 pub fn values(s: &AppSettings) -> Map<String, Value> {
     let flag = |path: &[&str], default: bool| pref(s, path).and_then(Value::as_bool).unwrap_or(default);
     let transition = pref(s, &["playback", "transition"]).and_then(Value::as_str).unwrap_or("gapless");
-    let seconds = pref(s, &["playback", "crossfadeSecs"]).and_then(Value::as_f64).unwrap_or(6.0).clamp(1.0, 12.0);
+    let seconds = if transition == "autoCrossfade" { 5.0 } else {
+        let key = if transition == "crossmix" { "crossmixSecs" } else { "crossfadeSecs" };
+        pref(s, &["playback", key]).and_then(Value::as_f64)
+            .or_else(|| pref(s, &["playback", "crossfadeSecs"]).and_then(Value::as_f64))
+            .unwrap_or(6.0).clamp(1.0, 20.0)
+    };
     let quality = match s.audio_quality.as_str() {
         "high" => "HIGH",
         "low" => "LOW",
@@ -20,7 +25,12 @@ pub fn values(s: &AppSettings) -> Map<String, Value> {
     out.insert("pauseOnMute".into(), json!(flag(&["playback", "pauseOnMute"], false)));
     out.insert("rememberState".into(), json!(flag(&["playback", "rememberState"], true)));
     out.insert("keepShuffle".into(), json!(flag(&["playback", "persistentShuffle"], false)));
-    out.insert("transition".into(), json!(if transition == "crossfade" { "MANUAL_CROSSFADE" } else { "OFF" }));
+    out.insert("transition".into(), json!(match transition {
+        "crossfade" => "MANUAL_CROSSFADE",
+        "autoCrossfade" => "AUTO_CROSSFADE",
+        "crossmix" => "CROSSMIX",
+        _ => "OFF",
+    }));
     out.insert("crossfadeSeconds".into(), json!(seconds));
     out.insert("audioQuality".into(), json!(quality));
     out.insert("dataSaver".into(), json!(flag(&["behavior", "dataSaver"], false)));
@@ -36,8 +46,13 @@ pub fn values(s: &AppSettings) -> Map<String, Value> {
 // a controller's values land here, keys this computer doesn't have are let go, and true when anything really changed
 pub fn apply(s: &mut AppSettings, values: &Map<String, Value>) -> bool {
     let before = serde_json::to_value(&*s).unwrap_or(Value::Null);
+    if let Some(transition) = values.get("transition") {
+        apply_one(s, "transition", transition);
+    }
     for (key, value) in values {
-        apply_one(s, key, value);
+        if key != "transition" {
+            apply_one(s, key, value);
+        }
     }
     serde_json::to_value(&*s).unwrap_or(Value::Null) != before
 }
@@ -53,10 +68,20 @@ pub fn apply_one(s: &mut AppSettings, key: &str, value: &Value) -> bool {
         ("pauseOnMute", Some(v), _) => set_pref(s, &["playback", "pauseOnMute"], json!(v)),
         ("rememberState", Some(v), _) => set_pref(s, &["playback", "rememberState"], json!(v)),
         ("keepShuffle", Some(v), _) => set_pref(s, &["playback", "persistentShuffle"], json!(v)),
-        // auto crossfade and crossmix are both songs blending, which this computer only does one way
-        ("transition", _, Some(v)) => set_pref(s, &["playback", "transition"], json!(if v == "OFF" { "gapless" } else { "crossfade" })),
+        ("transition", _, Some(v)) => set_pref(s, &["playback", "transition"], json!(match v {
+            "OFF" => "gapless",
+            "AUTO_CROSSFADE" => "autoCrossfade",
+            "CROSSMIX" => "crossmix",
+            _ => "crossfade",
+        })),
         ("crossfadeSeconds", _, _) => match value.as_f64() {
-            Some(v) => set_pref(s, &["playback", "crossfadeSecs"], json!(v.clamp(1.0, 12.0).round())),
+            Some(v) => {
+                let transition = pref(s, &["playback", "transition"]).and_then(Value::as_str);
+                if transition != Some("autoCrossfade") {
+                    let key = if transition == Some("crossmix") { "crossmixSecs" } else { "crossfadeSecs" };
+                    set_pref(s, &["playback", key], json!(v.clamp(1.0, 20.0).round()));
+                }
+            }
             None => return false,
         },
         // medium sits between this computer's two, and auto picks between them by itself
@@ -125,14 +150,14 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_only_mode_lands_on_the_closest_one_here() {
+    fn crossmix_syncs_and_phone_only_choices_land_on_the_closest_option() {
         let mut s = AppSettings::default();
         let mut sent = Map::new();
         sent.insert("transition".into(), json!("CROSSMIX"));
         sent.insert("audioQuality".into(), json!("MEDIUM"));
         sent.insert("playerStyle".into(), json!("FLAGSHIP"));
         apply(&mut s, &sent);
-        assert_eq!(values(&s)["transition"], json!("MANUAL_CROSSFADE"));
+        assert_eq!(values(&s)["transition"], json!("CROSSMIX"));
         assert_eq!(s.audio_quality, "auto");
     }
 }

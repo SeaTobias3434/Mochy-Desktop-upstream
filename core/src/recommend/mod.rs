@@ -148,7 +148,7 @@ impl Recommender {
 
     // up to three genres your top artists are filed under, weighted by plays, then genres you don't play yet to make five
     pub async fn genres(&self, taste: &Taste, hide_explicit: bool) -> (Vec<FeedSection>, Vec<FeedSection>) {
-        let Ok(grids) = self.innertube.moods_and_genres().await else { return (Vec::new(), Vec::new()) };
+        let Ok((grids, localized)) = self.innertube.genres_for_recommendations().await else { return (Vec::new(), Vec::new()) };
         // the grid whose titles read as genres, the other one is moods
         let Some(tiles) = grids.into_iter().max_by_key(|g| genres::genre_score(&g.items)).map(|g| g.items).filter(|t| !t.is_empty()) else {
             return (Vec::new(), Vec::new());
@@ -171,6 +171,15 @@ impl Recommender {
         let mut fresh: Vec<usize> = (0..tiles.len()).filter(|t| !yours.contains(t) && genres::is_genre(&tiles[*t].title)).collect();
         Rng::new(40).shuffle(&mut fresh);
         fresh.truncate(GENRE_ROWS - yours.len());
+
+        let tiles: Vec<MoodItem> = tiles.into_iter().map(|mut tile| {
+            if let Some(label) = localized.iter().flat_map(|grid| &grid.items)
+                .find(|item| item.browse_id == tile.browse_id && item.params == tile.params)
+            {
+                tile.title.clone_from(&label.title);
+            }
+            tile
+        }).collect();
 
         let yours_rows = join_all(yours.iter().map(|&t| self.genre_row(&tiles[t], "Because you listen to", taste, hide_explicit, t)));
         let fresh_rows = join_all(fresh.iter().map(|&t| self.genre_row(&tiles[t], "Try something new", taste, hide_explicit, t)));
