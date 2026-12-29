@@ -500,7 +500,7 @@ impl Decoder {
                 if self.shared.base_ms.load(Ordering::Acquire) > 0 {
                     let mut slot = self.shared.resumed_pcm.lock().unwrap();
                     let (_, data) = slot.get_or_insert_with(|| (self.rate, Vec::new()));
-                    data.extend(stereo.iter().step_by(2).take(24000 - data.len()).copied());
+                    data.extend(stereo.iter().step_by(2).take(self.rate as usize / 2 - data.len()).copied());
                 }
                 if let Some(boundary) = boundary {
                     let frames = boundary.saturating_sub(track.frames);
