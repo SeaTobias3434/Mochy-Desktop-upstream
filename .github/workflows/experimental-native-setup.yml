@@ -1,0 +1,65 @@
+name: Experimental native Rust setup preview
+on:
+  push:
+    branches: ["experiment/native-rust-setup-1.0.9"]
+    paths:
+      - "experimental/native-setup/**"
+      - ".github/workflows/experimental-native-setup.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-setup-preview-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-preview:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: experimental/native-setup
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust and asset preparation
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          rustup default stable
+          python -m pip install fonttools
+          if (!(Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "ffmpeg installation failed" }
+            $env:PATH += ";C:\ProgramData\chocolatey\bin"
+          }
+          python prepare_assets.py
+          if ($LASTEXITCODE -ne 0) { throw "Asset preparation failed" }
+      - name: Test native preview
+        run: |
+          cargo test --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Native preview tests failed" }
+      - name: Build native preview
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Build failed" }
+          New-Item -ItemType Directory -Force out
+          Copy-Item target/x86_64-pc-windows-msvc/release/mochy-native-setup-preview.exe out/Mochy-Desktop-Rust-Preview-1.0.9-x64.exe
+          $hash = Get-FileHash out/Mochy-Desktop-Rust-Preview-1.0.9-x64.exe -Algorithm SHA256
+          "$($hash.Hash)  Mochy-Desktop-Rust-Preview-1.0.9-x64.exe" | Set-Content out/SHA256SUMS.txt -Encoding ascii
+          Copy-Item README.md out/
+          Copy-Item Cargo.lock out/
+          $exe = [IO.File]::ReadAllBytes((Resolve-Path out/Mochy-Desktop-Rust-Preview-1.0.9-x64.exe))
+          $pe = [BitConverter]::ToInt32($exe,60)
+          if ([BitConverter]::ToUInt16($exe,$pe+4) -ne 0x8664) { throw "Not x64" }
+          $optional = $pe + 24
+          if ([BitConverter]::ToUInt16($exe,$optional) -ne 0x20b) { throw "Not PE32+" }
+          if ([BitConverter]::ToUInt32($exe,$optional+112+14*8) -ne 0) { throw "Managed CLR executable unexpected" }
+          Get-Content out/SHA256SUMS.txt
+      - name: Upload experimental preview only
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mochy-Desktop-Rust-Preview-1.0.9-x64
+          path: experimental/native-setup/out/
+          if-no-files-found: error
+          retention-days: 14
