@@ -1,0 +1,16 @@
+[package]
+name = "mochy-native-setup-preview"
+version = "1.0.9"
+edition = "2021"
+description = "Native Rust preview of Mochy Desktop 1.0.9 setup and removal"
+build = "build.rs"
+
+[dependencies]
+eframe = { version = "=0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde_json = "1"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+[profile.release]
+lto = "thin"
+strip = true
